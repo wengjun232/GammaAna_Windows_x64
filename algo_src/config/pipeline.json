@@ -1,0 +1,114 @@
+{
+  "project": "CZT 能谱四阶段流水线",
+  "energy_axis": {
+    "min_keV": 0.0,
+    "bin_keV": 0.5,
+    "n_channels": 6000,
+    "mca_note": "多道系统 6000 道、每道 0.5 keV，覆盖 0 至 3000 keV。内部计算仍以 keV 为单位，能谱绘图横轴按道址显示，道址等于能量除以 0.5"
+  },
+  "resolution": {
+    "model": "piecewise_fwhm_squared",
+    "source": "Geant4 11.4.3 的 config/response.conf，分段 FWHM 平方模型，三个锚点精确命中",
+    "fano": 0.10,
+    "pair_energy_eV": 4.64,
+    "noise_fwhm_keV_low": 1.2,
+    "anchors_keV": [59.54, 122.06, 661.66],
+    "anchors_relative_fwhm": [0.06, 0.05, 0.01487]
+  },
+  "detector": {
+    "material": "Cd0.9Zn0.1Te",
+    "thickness_mm": 5.0,
+    "density_g_cm3": 5.90,
+    "active_area_cm2": 1.0,
+    "source_distance_mm": 25.0,
+    "pearson4_eps": 0.04,
+    "pearson4_eps_note": "论文式扰动峰形的不对称参数，仅在 fit.peak_shape 取 pearson4 时生效；对称模式由 physics.peak_eps 置零"
+  },
+  "efficiency": {
+    "superseded_by": "data/Geant4sim/efficiency_curve.csv，导入层按 curve_keV 插值生成 data/model/efficiency.csv；以下解析锚点保留作历史对照，流水线不再调用",
+    "physical_model": "光电份额与全相互作用概率的乘积，质量衰减系数按 NIST XCOM 派生锚点作双对数分段插值",
+    "anchor_mu_pe_rho": [
+      [60.0, 6.092],
+      [100.0, 1.46],
+      [140.5, 0.637],
+      [1000.0, 0.00339]
+    ],
+    "anchor_mu_compton_rho": [
+      [60.0, 0.109],
+      [1000.0, 0.0528]
+    ],
+    "anchor_mu_rayleigh_rho": [
+      [60.0, 0.236]
+    ],
+    "rayleigh_power": -2.0,
+    "photoelectric_power_low": -2.8,
+    "photoelectric_power_high": -3.0,
+    "window": {
+      "model": "exp(-(E0/E)^3)",
+      "E0_keV": 22.0
+    },
+    "charge_collection": 0.97,
+    "sim_norm": 0.143,
+    "curve_keV": [10.0, 20.0, 30.0, 40.0, 50.0, 59.54, 80.0, 100.0, 122.06, 140.5, 200.0, 238.63, 300.0, 356.02, 400.0, 500.0, 583.19, 661.66, 800.0, 911.2, 1000.0, 1173.23, 1332.49, 1500.0, 2000.0, 2614.5, 3000.0]
+  },
+  "fit": {
+    "model": "外部 Geant4 谱用对称近高斯 Pearson-IV 峰形加二次本底拟合，nu 与 eps 固定为零，m 取 symmetric_m；切回 pearson4 时复现论文式 (1) 的完整参数拟合",
+    "reference_fit_package": "/home/wengjun/postdoc/spectrum_fit/python/fit_pack.py",
+    "parameters": ["area", "a", "shift", "bg0", "bg1", "bg2"],
+    "peak_shape": "symmetric",
+    "symmetric_m": 25.0,
+    "window_fwhm": 3.2,
+    "window_fwhm_low": 1.8,
+    "window_fwhm_high": 3.0,
+    "window_note": "外部 Geant4 谱低能侧带电荷收集拖尾与 Cd/Te K 逃逸伴峰，低能侧按 1.8 倍半高宽取窗，高能侧按 3.0 倍取窗；window_fwhm 仅是未配置两侧时的兼容取值",
+    "group_fwhm": 5.0,
+    "background_degree": 2,
+    "eps_fixed": 0.04,
+    "chi2_max": 12.0,
+    "model_mismatch_fraction": 0.03,
+    "model_mismatch_note": "外部 Geant4 谱是无统计涨落的期望值谱，按谱高的 3% 计入模型失配权重，避免约化卡方被纯泊松权重放大",
+    "max_nfev": 600
+  },
+  "calibration": {
+    "a_poly_degree": 3,
+    "a_fit_range_keV": [10.0, 3000.0],
+    "a_fit_points": 64,
+    "shape_poly_degree": 1,
+    "efficiency_poly_degree": 3,
+    "energy_fit_degree": 1
+  },
+  "deconvolution": {
+    "method": "Shepp-Vardi MLEM",
+    "iterations": 220,
+    "smooth_sigma_channel": 0.55,
+    "channel_unit_note": "本段平滑宽度、初始平滑与峰间距按道计，道宽为 0.5 keV，改动 bin_keV 时一并复核这些参数",
+    "prominence_fraction": 0.03,
+    "prominence_poisson_k": 3.0,
+    "min_energy_keV": 40.0,
+    "min_sigma": 12.0,
+    "area_systematic_fraction": 0.08,
+    "area_window_fwhm": 3.5
+  },
+  "identification": {
+    "method": "列归一化非负稀疏解混，去偏重估，z 检验剪枝，强线覆盖复核",
+    "lam": 1.0,
+    "z_min": 3.0,
+    "corr_max": 0.98,
+    "resid_max": 4.0,
+    "missing_check": 0.4,
+    "k_window": 2.0,
+    "k_window_note": "候选库线的匹配半窗取 2 倍峰位标准差，约 1.2 keV。6000 道下 232Th 子体的 57.76 keV 弱峰会被解谱提出，与 241Am 的 59.54 keV 相差 1.78 keV，3 倍标准差窗口会把两者连上而误报；所有真实刻度峰与库线的偏差都在 0.25 keV 以内",
+    "floor_keV": 1.0,
+    "visible_fraction": 0.08,
+    "artifact_windows_keV": [[70.0, 78.0], [82.0, 88.0], [508.0, 514.0]],
+    "artifact_note": "铅屏蔽特征 X 射线与 Cd/Te 逃逸伴峰所在能区，以及 511 keV 正电子湮没辐射与 232Th 的 510.77 keV 线不可分辨的能区，这些观测峰不参与核素识别"
+  },
+  "simulation": {
+    "status": "已停用，能谱改为从 data/Geant4sim 导入，以下参数不再被调用",
+    "background_constant": 12.0,
+    "background_exp_amplitude": 45.0,
+    "background_exp_scale_keV": 320.0,
+    "compton_fraction": 0.55,
+    "compton_edge_width_keV": 3.0
+  }
+}

@@ -1,0 +1,18 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file alias="GammaSense.png">resources/GammaSense.png</file>
+        <file>resources/tabler-player-play-filled.png</file>
+        <file>resources/tabler-player-stop-filled.png</file>
+        <file>resources/tabler-trash.png</file>
+        <file>resources/tabler-circle-open-arrow-up.png</file>
+        <file>resources/tabler-folder-open.png</file>
+        <file>resources/tabler-refresh.png</file>
+        <file>resources/tabler-restore.png</file>
+        <file>resources/lucide-save.png</file>
+        <file>resources/lucide-undo-2.png</file>
+        <file>resources/tabler-activity.png</file>
+        <file>resources/tabler-eraser.png</file>
+        <file>resources/tabler-timeline.png</file>
+        <file>resources/lucide-axis-3d.png</file>
+    </qresource>
+</RCC>

@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# 从本套源码重新构建 Windows 绿色版上位机。
+#
+# 前置条件：Qt 5.14.2 MinGW 7.3 SDK 已解压，默认位置 E:/_mca_qt_sdk/root。该 SDK 由 Qt
+# 在线仓库的 qtbase、qtcharts、qtserialport、qttools、d3dcompiler_47、
+# opengl32sw、mingwruntime 与 tools_mingw 组件解压合并得到，解压后需把
+# 5.14.2/mingw73_64/mkspecs/qconfig.pri 中的 QT_LICHECK 行注释掉，本脚本会自动处理。
+#
+# 运行方式，在 Git Bash 下二选一：
+#   bash build_windows_portable.sh
+#   mingw32-make.exe -f Makefile portable
+# Windows 命令行下可双击 build.bat。
+#
+# 源码包解压到任意目录都能构建，位置由脚本自身所在目录推导。以下环境变量可覆盖默认值：
+#   MCA_QT_SDK     Qt SDK 根目录
+#   MCA_BUILD_DIR  纯 ASCII 的临时编译目录，MinGW 对中文路径支持不稳
+#   MCA_OUT_DIR    绿色版输出目录
+#   MCA_ZIP_PATH   绿色版压缩包路径
+#   MCA_PYTHON     打包步骤使用的 Python 解释器
+set -euo pipefail
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SDK="${MCA_QT_SDK:-/e/_mca_qt_sdk/root}"
+BUILD="${MCA_BUILD_DIR:-/e/_mca_win_build}"
+OUT="${MCA_OUT_DIR:-$SRC/dist/GammaSense_Windows_x64}"
+ZIP="${MCA_ZIP_PATH:-$SRC/dist/GammaSense_Windows_x64.zip}"
+PYTHON="${MCA_PYTHON:-python}"
+
+# 经 mingw32-make 调用时，环境变量里的路径会被转成 E:/ 盘符形式，而 PATH
+# 查找只认 /e/ 形式。这里统一归一，两种调用方式得到同样的构建结果。
+if command -v cygpath >/dev/null 2>&1; then
+    SRC="$(cygpath -u "$SRC")"
+    SDK="$(cygpath -u "$SDK")"
+    BUILD="$(cygpath -u "$BUILD")"
+    OUT="$(cygpath -u "$OUT")"
+    ZIP="$(cygpath -u "$ZIP")"
+    # 双击 build.bat 传入的 MCA_PYTHON 是 Windows 盘符路径，转成 MSYS 形式才能执行
+    case "$PYTHON" in
+        *:*) PYTHON="$(cygpath -u "$PYTHON" 2>/dev/null || printf '%s' "$PYTHON")" ;;
+    esac
+fi
+QT="$SDK/5.14.2/mingw73_64"
+MINGW="$SDK/Tools/mingw730_64"
+
+mkdir -p "$(dirname "$OUT")" "$(dirname "$ZIP")"
+
+for f in "$QT/bin/qmake.exe" "$MINGW/bin/g++.exe" "$QT/bin/Qt5Core.dll"; do
+    [ -f "$f" ] || { echo "缺少 SDK 文件: $f"; echo "当前 shell: $(uname -s 2>/dev/null || echo unknown)"; echo "可用 MCA_QT_SDK 指定 SDK 根目录"; exit 1; }
+done
+command -v "$PYTHON" >/dev/null 2>&1 || { echo "找不到 Python 解释器: $PYTHON"; echo "可用 MCA_PYTHON 指定 python.exe 的完整路径"; exit 1; }
+"$PYTHON" -c "import sys, zipfile" >/dev/null 2>&1 || { echo "Python 解释器不可用: $PYTHON"; echo "可用 MCA_PYTHON 指定 python.exe 的完整路径"; exit 1; }
+
+# 离线解压包没有 licheck.exe，关闭 qmake 的许可证自检
+if grep -q '^QT_LICHECK' "$QT/mkspecs/qconfig.pri"; then
+    sed -i 's/^QT_LICHECK/# QT_LICHECK/' "$QT/mkspecs/qconfig.pri"
+fi
+
+# 源码副本放到纯 ASCII 目录，MinGW 对中文路径支持不稳
+mkdir -p "$BUILD/models" "$BUILD/resources"
+cp "$SRC"/*.cpp "$SRC"/*.h "$SRC"/*.hpp "$SRC"/specpipe.c "$BUILD"/
+cp "$SRC"/GammaSense.qrc "$SRC"/GammaSense.rc "$BUILD"/
+# 工具栏图标已预渲染成 PNG，qrc 只引用 PNG。PNG 由 QtGui 内置解码，
+# 绿色版不再依赖 Qt5Svg.dll 与 imageformats/qsvg.dll，精简 SDK 也能正常显示图标。
+cp "$SRC"/resources/*.png "$SRC"/resources/GammaSense.ico "$BUILD"/resources/
+cp "$SRC"/models/*.txt "$BUILD"/models/
+cp "$SRC/GammaSense.pro" "$BUILD/mca_win.pro"
+# Qt 5.14.2 的 QSerialPort 枚举没有 Baud921600，构建副本换成等价数值，通讯参数不变
+sed -i 's/QSerialPort::Baud921600/921600/' "$BUILD/mainwindow.cpp"
+sed -i '/MainWindow w;/a\    w.resize(1360, 820);' "$BUILD/main.cpp"
+sed -i 's/w\.show();/w.showMaximized();/' "$BUILD/main.cpp"
+
+export PATH="$MINGW/bin:$QT/bin:$PATH"
+cd "$BUILD"
+qmake.exe mca_win.pro -config release -o Makefile.win
+mingw32-make.exe -f Makefile.win -j"$(nproc 2>/dev/null || echo 2)" > "$BUILD/build.log" 2>&1 || {
+    tail -60 "$BUILD/build.log"
+    exit 1
+}
+
+# 手工组装运行库。windeployqt 会把该 SDK 的 release 版 qwindows.dll 误判为 debug 插件，
+# 因此按 PE 导入表收集，不调用 windeployqt。
+mkdir -p "$OUT/platforms" "$OUT/styles" "$OUT/imageformats" "$OUT/models"
+cp "$BUILD/release/GammaSense.exe" "$OUT/GammaSense.exe"
+
+# 绿色包里的运行库若与 SDK 完全一致就不再覆盖。旧版程序正在运行时，
+# Windows 会锁住已加载的 DLL，重复复制会报 Device or resource busy。
+copy_if_changed() {
+    if [ -f "$2" ] && cmp -s "$1" "$2"; then return 0; fi
+    cp -p "$1" "$2"
+}
+for d in Qt5Core Qt5Gui Qt5Widgets Qt5Charts Qt5SerialPort \
+         libEGL libGLESv2 d3dcompiler_47 opengl32sw \
+         libgcc_s_seh-1 libstdc++-6 libwinpthread-1; do
+    copy_if_changed "$QT/bin/$d.dll" "$OUT/$d.dll"
+done
+copy_if_changed "$QT/plugins/platforms/qwindows.dll" "$OUT/platforms/qwindows.dll"
+copy_if_changed "$QT/plugins/styles/qwindowsvistastyle.dll" "$OUT/styles/qwindowsvistastyle.dll"
+for f in "$QT"/plugins/imageformats/*.dll; do
+    copy_if_changed "$f" "$OUT/imageformats/$(basename "$f")"
+done
+cp "$SRC"/models/*.txt "$OUT/models/"
+cp "$SRC"/resources/GammaSense.png "$SRC"/resources/GammaSense.ico "$OUT/"
+
+# 说明文档随源码一起提供，内容变化时同步到输出目录，重复构建不会留下旧版说明。
+if [ -f "$SRC/使用说明.txt" ]; then
+    copy_if_changed "$SRC/使用说明.txt" "$OUT/使用说明.txt"
+fi
+
+# 生成启动脚本并打包，文本内容统一用 CRLF
+"$PYTHON" - "$(cygpath -w "$OUT")" "$(cygpath -w "$ZIP")" <<'PY'
+import os, sys, zipfile
+out, zippath = sys.argv[1], sys.argv[2]
+bat = (
+    '@echo off\r\n'
+    'cd /d "%~dp0"\r\n'
+    'if not exist "GammaSense.exe" goto missing\r\n'
+    'start "" "GammaSense.exe"\r\n'
+    'exit /b 0\r\n'
+    ':missing\r\n'
+    'echo ERROR: GammaSense.exe was not found in this folder.\r\n'
+    'pause\r\n'
+    'exit /b 1\r\n'
+)
+with open(os.path.join(out, 'Run_GammaSense.bat'), 'wb') as f:
+    f.write(bat.encode('ascii'))
+readme = os.path.join(out, '使用说明.txt')
+if not os.path.exists(readme):
+    print('警告: 使用说明.txt 缺失，请从源码包中取回')
+base = os.path.dirname(out)
+# 绿色包只收运行时文件，源码目录、构建入口与仓库元数据一律不进包。
+# 输出目录内若被解压进同名文件夹，该副本同样排除，避免打进一套旧运行库。
+skip_dirs = {'.git', 'algo_src', 'source', 'build', os.path.basename(out)}
+skip_files = {'Makefile', 'build_windows_portable.sh', 'build.bat',
+              'GammaSense_源码.zip', 'specpipe_calibration.bin'}
+with zipfile.ZipFile(zippath, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    for root, dirs, files in os.walk(out):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for name in sorted(files):
+            if name in skip_files:
+                continue
+            p = os.path.join(root, name)
+            z.write(p, os.path.relpath(p, base).replace('\\', '/'))
+with zipfile.ZipFile(zippath) as z:
+    assert z.testzip() is None
+    print('打包完成: %s (%d 个文件)' % (zippath, len(z.namelist())))
+PY
+
+echo "完成: $ZIP"

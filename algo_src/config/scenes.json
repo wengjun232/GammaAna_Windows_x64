@@ -1,0 +1,129 @@
+{
+  "purpose": "单核素谱与混合核素谱，由 Geant4 单核素谱按相对强度线性叠加，统一导入为 6000 道多道谱并乘 mca_scale_factor，用于解谱方法与核素识别的端到端验证",
+  "components_unit": "相对强度，按各核素谱最强道窗口净面积折算",
+  "default_applications": ["calibration_basic"],
+  "applications_note": "单个场景可用 applications 字段覆盖此默认值。识别层按标签从核素库取子集，产品按销售场景配置。混合场景按成分核素所属标签组显式指定集合，识别库必须包含全部成分核素，否则会出现确定性的漏报。",
+  "scene_note": "五个单核素谱与三个基础核素混合谱保留原有端到端基线，用 calibration_basic 识别集。其余七个混合谱按能区分布、线密度与应用场景增加核素种类，用 scene_mixed 收敛候选列，天然本底混合用 natural_background。成分核素均具备 Geant4 输出谱且已登记在 config/nuclides.json。",
+  "scenes": [
+    {
+      "id": "single_241Am",
+      "kind": "single",
+      "components": {"241Am": 1.0},
+      "target_peak_counts": 150000.0,
+      "applications": ["calibration_basic"],
+      "seed": 401
+    },
+    {
+      "id": "single_57Co",
+      "kind": "single",
+      "components": {"57Co": 1.0},
+      "target_peak_counts": 150000.0,
+      "applications": ["calibration_basic"],
+      "seed": 402
+    },
+    {
+      "id": "single_137Cs",
+      "kind": "single",
+      "components": {"137Cs": 1.0},
+      "target_peak_counts": 150000.0,
+      "applications": ["calibration_basic"],
+      "seed": 403
+    },
+    {
+      "id": "single_60Co",
+      "kind": "single",
+      "components": {"60Co": 1.0},
+      "target_peak_counts": 150000.0,
+      "applications": ["calibration_basic"],
+      "seed": 404
+    },
+    {
+      "id": "single_232Th",
+      "kind": "single",
+      "components": {"232Th": 1.0},
+      "target_peak_counts": 150000.0,
+      "applications": ["calibration_basic"],
+      "seed": 405
+    },
+    {
+      "id": "mix_three",
+      "kind": "mixed",
+      "components": {"57Co": 0.8, "137Cs": 1.0, "60Co": 1.2},
+      "target_peak_counts": 180000.0,
+      "applications": ["calibration_basic"],
+      "seed": 202
+    },
+    {
+      "id": "mix_four",
+      "kind": "mixed",
+      "components": {"241Am": 0.9, "57Co": 0.8, "137Cs": 1.0, "232Th": 1.1},
+      "target_peak_counts": 180000.0,
+      "applications": ["calibration_basic"],
+      "seed": 303
+    },
+    {
+      "id": "mix_all",
+      "kind": "mixed",
+      "components": {"241Am": 0.7, "57Co": 0.8, "137Cs": 1.0, "60Co": 1.1, "232Th": 0.9},
+      "target_peak_counts": 200000.0,
+      "applications": ["calibration_basic"],
+      "seed": 505
+    },
+    {
+      "id": "mix_low_energy",
+      "kind": "mixed",
+      "components": {"241Am": 0.9, "57Co": 1.0, "133Ba": 1.1, "141Ce": 1.0},
+      "target_peak_counts": 180000.0,
+      "applications": ["scene_mixed"],
+      "seed": 601
+    },
+    {
+      "id": "mix_mid_energy",
+      "kind": "mixed",
+      "components": {"103Ru": 0.9, "214Bi": 1.0, "137Cs": 1.1, "95Nb": 0.9, "54Mn": 1.0},
+      "target_peak_counts": 180000.0,
+      "applications": ["scene_mixed"],
+      "seed": 602
+    },
+    {
+      "id": "mix_high_energy",
+      "kind": "mixed",
+      "components": {"60Co": 1.0, "22Na": 0.9, "40K": 1.1, "24Na": 0.9, "232Th": 1.0},
+      "target_peak_counts": 180000.0,
+      "applications": ["scene_mixed"],
+      "seed": 603
+    },
+    {
+      "id": "mix_background",
+      "kind": "mixed",
+      "components": {"232Th": 1.0, "40K": 1.1, "214Bi": 0.9, "214Pb": 1.0},
+      "target_peak_counts": 180000.0,
+      "applications": ["natural_background"],
+      "seed": 604
+    },
+    {
+      "id": "mix_extended_low",
+      "kind": "mixed",
+      "components": {"241Am": 0.9, "133Ba": 1.0, "141Ce": 0.9, "51Cr": 1.0},
+      "target_peak_counts": 180000.0,
+      "applications": ["scene_mixed"],
+      "seed": 605
+    },
+    {
+      "id": "mix_monitor",
+      "kind": "mixed",
+      "components": {"131I": 1.0, "51Cr": 0.9, "54Mn": 1.0, "22Na": 0.9},
+      "target_peak_counts": 180000.0,
+      "applications": ["scene_mixed"],
+      "seed": 606
+    },
+    {
+      "id": "mix_wide",
+      "kind": "mixed",
+      "components": {"241Am": 0.8, "57Co": 0.9, "133Ba": 0.9, "137Cs": 1.0, "54Mn": 0.9, "60Co": 1.0, "24Na": 0.8, "232Th": 0.9},
+      "target_peak_counts": 200000.0,
+      "applications": ["scene_mixed"],
+      "seed": 607
+    }
+  ]
+}

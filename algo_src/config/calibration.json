@@ -1,0 +1,35 @@
+{
+  "purpose": "四个单核素刻度谱，由 data/Geant4sim 的 Geant4 hSmear 谱导入为 6000 道多道谱，用于峰形拟合、能量分辨率、线性度与响应矩阵构建",
+  "activity_definition": "按 target_peak_counts 与最强道窗口净计数缩放 Geant4 谱，重采样到 0.5 keV 每道后统一乘 config/geant4.json 的 mca_scale_factor，源强标度按同一比例缩放自 emitted_photons",
+  "energy_coverage_keV": [59.54, 1332.49],
+  "spectra": [
+    {
+      "id": "241Am",
+      "nuclide": "241Am",
+      "lines_keV": [59.54],
+      "target_peak_counts": 260000.0,
+      "seed": 101
+    },
+    {
+      "id": "57Co",
+      "nuclide": "57Co",
+      "lines_keV": [122.06, 136.47],
+      "target_peak_counts": 300000.0,
+      "seed": 102
+    },
+    {
+      "id": "137Cs",
+      "nuclide": "137Cs",
+      "lines_keV": [661.66],
+      "target_peak_counts": 280000.0,
+      "seed": 103
+    },
+    {
+      "id": "60Co",
+      "nuclide": "60Co",
+      "lines_keV": [1173.23, 1332.49],
+      "target_peak_counts": 250000.0,
+      "seed": 104
+    }
+  ]
+}

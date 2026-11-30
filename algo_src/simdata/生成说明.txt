@@ -1,0 +1,53 @@
+GammaSense 模拟数据基线生成说明
+
+生成脚本按下列口径构造带多道采集基线的刻度谱与场景谱。原有 data/export 下的 Geant4 谱与流水线谱只含全能峰、康普顿连续谱和低能拖尾，谱底是确定性的期望计数，高道大量为零，也没有采集时间。实测多道谱在低道有 pedestal 噪声峰，全谱有连续本底，每道计数是带泊松涨落的整数。这批数据把三类采集成分叠加到刻度谱与场景谱上，供 GammaSense 导入、刻度、解谱与识别使用。data/export/csv/Geant4sim 下的 36 张原始单核素谱是流水线输入，保持原样，未叠加基线。
+
+一、实测谱的能量定标
+
+基线取自 E:/CZT_test/2026-10-20/Imdetek.Spe。该文件是 10000 Bq 的 241Am 谱，8192 道，采集于 2026 年 10 月 15 日 16:13:36，活时间 281.57 s，实时间 1053.73 s。文件的 $MCA_CAL 为 0 1 0，只给道址，没有能量刻度；$ROI 圈出 474 至 536 道，是 241Am 的 59.54 keV 全能峰。
+
+以两侧带中位数 97.0 与 2.0 counts 每道连成直线扣除本底，ROI 内按权重求得峰质心 503.46 道，净峰面积 19 100 counts。由此得到实测谱每道 0.118260 keV，59.54 keV 峰对应道址 503.46。输出谱是 6000 道、0.5 keV 每道，一个输出道覆盖 4.228 个实测道，59.54 keV 峰落在输出谱第 119 道。
+
+二、pedestal 位置与计数
+
+实测谱 0 至 16 道全零，第 17 道起出现计数，峰值 1 959 007 counts，第 30 道 735 844 counts，第 60 道 1 289 counts，第 80 道 12 counts。80 至 200 道的平台本底中位 10.0 counts 每实测道。470 道以上接近全能峰的计数属于 241Am 的低能拖尾，540 道以上只剩零星计数，提取基线时均不纳入。
+
+pedestal 形状取实测谱第 17 至 100 道，减去 80 至 100 道的平台水平 10.5 counts，按能量等价积分到 0.5 keV 输出道，再归一到峰值为 1。输出谱第 4 道达峰，第 16 道附近并入连续本底，对应约 2 至 8 keV。此前按 8192 道到 6000 道的道数比折算，噪声峰被放在约 6 至 37 keV，与实测能量轴不符，现已按 59.54 keV 的位置修正。
+
+峰值按实测单道峰值乘活时间比 300.00 除以 281.57，即 1 959 007 乘 1.06545，定为 2 087 233 counts。电子学噪声的计数率由仪器与采集时长决定，不随放射源活度变，因此这一项只按活时间折算，不乘活度比。本底谱 background.Spe 泊松抽样后的实际峰值为 2 086 707 counts。此前该峰值只有 31 102 counts，比实测量级低约 63 倍。
+
+三、10000 Bq 的计数定标
+
+输出谱的放射源活度定为 10000 Bq，与实测谱相同。活时间 300.00 s，实时间 330.00 s。59.54 keV 目标净峰面积取实测净峰面积乘活时间比，为 20 350 counts。流水线 241Am 刻度谱在同一能量窗口 112 至 126 道的净峰面积为 530 867 counts，两者之比 0.03833288 作为全部 19 张信号谱的统一缩放系数。
+
+缩放后 241Am 的 59.54 keV 峰高约 2 583 counts 每 0.5 keV 道。实测谱该峰单道 606 counts，按 0.118260 keV 换算到 0.5 keV 道约 2 562 counts，两者一致。信号谱整体计数降到原来的约 3.8%，刻度谱与场景谱保持流水线原有的相对强度关系。
+
+连续本底形状沿用 config/pipeline.json 停用的 simulation 段，常数项 12.0、指数幅度 45.0、衰减长度 320.0 keV。幅度按实测平台本底 10.0 counts 每实测道折算到 0.5 keV 输出道，再乘活时间比，低能端定为 47 counts 每输出道，3000 keV 处降到约 10 counts 每输出道。连续本底随源活度变，信号缩放系数改变时应同步复核这一项。
+
+基线期望值总量 6 558 992 counts，其中 pedestal 占绝大部分。叠加后每道按期望计数作泊松抽样，结果为非负整数。每张谱用固定种子的独立随机序列，重新生成可复现。输出谱实时间仍按 330 s 给出，未复现实测谱 73% 的死时间，噪声峰计数按活时间折算，与电子学触发率的口径一致。
+
+四、软件侧的配套修正
+
+把 pedestal 抬到实测量级后，反卷积寻峰会把这个低能噪声峰计入全谱最大峰高。原实现按最大峰高的 3% 取 prominence 阈值，阈值随之升到约 60 000 counts，高于 10000 Bq 条件下所有真实全能峰，解谱与核素识别全部返回空结果。
+
+已在能谱处理部分修正这一处。反卷积求全局最大峰高与搜索局部极大时，跳过 40 keV 低能截止以下的道，pedestal 不再参与阈值统计，也不产生候选峰。硬件通讯、能量刻度、响应矩阵、界面交互均未改动。上游 C 库的 src/sp_deconvolve.c 与 single 副本已同步，Windows 绿色包随之重建。这一修正同时让软件能直接处理带大幅低道噪声的实测谱。
+
+五、验证结果
+
+用软件自身的 spectrum_io 与 SpectrumEngine 回读校验。19 张谱均为 6000 道，CRLF 换行，活时间 300 s、实时间 330 s、0.5 keV 每道、零点 0，$SPEC_REM 段记有 ACTIVITY_BQ、AM241_PEAK_CHANNEL、MEASURED_KEV_PER_CHANNEL、SIGNAL_SCALE、PEDESTAL_PEAK、BACKGROUND_PEAK、POISSON 与 SIGNAL 八项。
+
+241Am 单谱加基线前后均只命中 241Am，解谱均只提出 59.6 keV 一个峰。mix_all 混合谱加基线前后均命中同样的 6 个核素，解谱峰位由 13 个减为 8 个，弱峰在 10000 Bq 的计数水平与连续本底下未达到显著性要求，属正常统计效应。纯本底谱识别 0 个核素、解谱 0 个峰，基线本身不会被误判为核素信号。pedestal 落在约 2 至 12 keV，低于软件 40 keV 的低能截止，不进入刻度峰拟合窗口。
+
+六、文件清单
+
+cal 子目录 4 张刻度谱，scenes 子目录 15 张场景谱，每张各有一份 .Spe 与一份 .csv，文件名与原数据一致，便于对照。background.Spe 与 background.csv 为纯本底谱，不含 Geant4 信号，用独立随机序列生成，代表同一条件下另一次等时长本底采集，供软件的本底谱扣除功能使用。
+
+baseline_template.csv 记录 6000 道的基线期望值，列依次为 channel、E_keV、pedestal_counts、background_counts、total_expected_counts，数值未作泊松抽样。预览_241Am.png 为原始模拟谱与 10000 Bq 定标并叠加基线后的对数计数对比。make_simdata.py 为生成脚本。
+
+七、重跑方法
+
+在工程根执行 make simdata 即可重建全部文件，输出写到自动创建的 dist/Simdatas。直接执行 python algo_src/simdata/make_simdata.py 时输出到脚本所在目录。脚本只用 Python 标准库，Pillow 仅用于画预览图，未安装时自动跳过。输入为实测文件与 data/export/csv 下的 cal、scenes 两组谱。
+
+实测谱、输入目录与输出目录三个路径可用环境变量 GAMMASENSE_MEASURED_SPE、GAMMASENSE_CSV_ROOT 与 GAMMASENSE_SIM_OUT 覆盖，不设置时沿用脚本配置区的默认路径。在工程内执行 make simdata 等效于重跑本脚本，WSL 下默认按 /mnt 挂载路径取值，Git Bash 下可用 SIM_SPE、SIM_CSV 与 SIM_OUT 三个 make 变量传入盘符形式的路径。算法源码包 algo_src/simdata 下保存同一份脚本副本。
+
+配置区可改的参数包括 SOURCE_ACTIVITY_BQ、REFERENCE_ACTIVITY_BQ、AM241_PEAK_KEV、SIGNAL_MODE、PEDESTAL_TAIL_CHANNEL、PEDESTAL_PLATEAU_FROM、PEDESTAL_PLATEAU_TO、PEDESTAL_SCALE、BACKGROUND_SCALE、BACKGROUND_CONST、BACKGROUND_EXP_AMP、BACKGROUND_EXP_SCALE_KEV、LIVE_SECONDS、REAL_SECONDS、SEED 与 MAKE_PREVIEW。SIGNAL_MODE 取 activity 时按活度定标信号谱，取 keep 时保留流水线原始计数强度。PEDESTAL_SCALE 与 BACKGROUND_SCALE 分别单独放大或缩小噪声峰与连续本底，取 1.0 时为实测量级。峰质心、每道能量、活时间比、信号缩放系数、噪声峰值与连续本底幅度均由脚本从实测文件自动计算，不需要手工给定。

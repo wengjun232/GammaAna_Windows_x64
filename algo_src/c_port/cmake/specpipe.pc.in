@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@CMAKE_INSTALL_FULL_LIBDIR@
+includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@
+
+Name: specpipe
+Description: CZT 能谱刻度、反卷积与核素识别 C 接口
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lspecpipe
+Libs.private: -lm
+Cflags: -I${includedir}

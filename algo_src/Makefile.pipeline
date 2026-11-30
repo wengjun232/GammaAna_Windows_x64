@@ -1,0 +1,422 @@
+# CZT 能谱四阶段流水线，仅用于 WSL Linux 环境。
+#
+# 运行方式：在项目根目录执行 make，解释器由 PYTHON 指定，默认 python3。
+#
+# 目标按数据与绘图分开，每个目标只做一类事。
+#
+# 能谱图一律成对出图：无后缀文件为从零起的线性纵轴，带 _log 后缀的文件
+# 为对数纵轴，两者内容相同、纵轴尺度不同，各自独立成文件，便于对照峰高
+# 比例与弱峰细节。效率曲线、响应矩阵、分辨率与线性度诊断图保持单张。
+#
+#   import             外部谱导入，产出效率曲线、刻度谱、解谱用谱，不产生任何图
+#   import_draw        外部谱绘图，读取 import 的文件，不改动任何数据文件
+#   calibration        刻度数据，四个刻度谱的拟合结果、刻度样点表与响应矩阵
+#   calibration_draw   刻度绘图，逐个核素的拟合曲线、能量分辨率与线性度
+#   deconvolve         解谱数据与谱表
+#   identify           核素识别结果
+#
+# 依赖链由文件目标直接表达：
+#
+#   效率曲线与刻度清单共同决定刻度能谱
+#   刻度能谱决定逐个核素的拟合结果与峰中心
+#   多个拟合结果决定刻度样点表、能量刻度、响应矩阵与效率拟合
+#   响应矩阵与测量能谱决定谱表
+#   谱表决定核素识别结果
+#   各阶段产物决定对应绘图与汇总报告
+#
+# 数据目标依赖 ALGO_SRC，绘图目标依赖 LIB_SRC。改动绘图模块不会重算能谱，
+# 改动算法模块会同时刷新数据与图。拟合、刻度、解谱、核素识别分别对应
+# specpipe 下的四个模块，scripts 目录只做参数解析与文件读写。所有阈值
+# 集中在 config 目录。
+#
+# 核素线表与识别层解耦。config/nuclides.json 登记全部核素及应用场景标签，
+# config/scenes.json 的 default_applications 给出未单独指定标签的场景默认值，
+# 混合场景用 applications 字段按成分核素显式指定标签组。改动这两个配置会
+# 重新生成 data/id 下的结果，其他阶段产物不受影响。临时对照可调用
+# scripts/step_identify.py 的 --applications 与 --all-applications 参数。
+#
+# 能量轴由 config/pipeline.json 的 energy_axis 给出，响应矩阵形状、绘图横轴
+# 与核验范围共用该配置，源码内不写死道数与能量上限。当前为 6000 道、每道
+# 0.5 keV，能谱图横轴按道址显示、纵轴为 count；分辨率、线性度、效率等诊断
+# 图横轴保留 keV。
+#
+# 能谱输入改为外部 Geant4 谱，本项目不再做蒙特卡洛模拟。data/Geant4sim 下
+# 的 <核素>_3MeV.csv 为只读输入，config/geant4.json 给出目录、文件变体、
+# 核素名映射与效率曲线列映射。import 系列目标只做校验、面积守恒重采样、缩放
+# 与线性叠加，缩放系数放在 config/geant4.json 的 mca_scale_factor，
+# simulation 与 simulation_draw 保留为兼容别名。
+
+PYTHON ?= python3
+SHELL := /bin/sh
+
+CAL_IDS := $(shell $(PYTHON) -c "import json;print(' '.join(x['id'] for x in json.load(open('config/calibration.json'))['spectra']))")
+SCENE_IDS := $(shell $(PYTHON) -c "import json;print(' '.join(x['id'] for x in json.load(open('config/scenes.json'))['scenes']))")
+
+CFG := $(wildcard config/*.json)
+LIB_SRC := $(wildcard specpipe/*.py)
+ALGO_SRC := $(filter-out specpipe/plotting.py specpipe/simulate.py,$(LIB_SRC))
+
+G4_DIR := data/Geant4sim
+G4_SPECTRA := $(wildcard $(G4_DIR)/*_3MeV.csv)
+G4_META := $(wildcard $(G4_DIR)/*.meta.json)
+G4_EFF := $(G4_DIR)/efficiency_curve.csv
+G4_SRC := $(G4_SPECTRA) $(G4_META) $(G4_EFF)
+
+EXPORT_DIR := data/export
+EXPORT_MANIFEST := $(EXPORT_DIR)/manifest.json
+EXPORT_SRC := $(wildcard data/cal/*.csv) $(wildcard data/scenes/*.csv) $(G4_SPECTRA)
+
+EFF_CURVE := data/model/efficiency.csv
+RESPONSE := data/model/response_matrix.npy
+ENERGY_RESPONSE := data/model/energy_response.json
+EFF_FIT := data/model/efficiency_fit.json
+CAL_POINTS := data/fit/calibration_points.csv
+
+CAL_SPECTRA := $(addprefix data/cal/,$(addsuffix .csv,$(CAL_IDS)))
+CAL_TRUTHS := $(addprefix data/cal/,$(addsuffix .truth.json,$(CAL_IDS)))
+CAL_FITS := $(addprefix data/fit/,$(addsuffix .json,$(CAL_IDS)))
+SCENE_SPECTRA := $(addprefix data/scenes/,$(addsuffix .csv,$(SCENE_IDS)))
+SCENE_TRUTHS := $(addprefix data/scenes/,$(addsuffix .truth.json,$(SCENE_IDS)))
+PEAK_TABLES := $(addprefix data/peaks/,$(addsuffix .csv,$(SCENE_IDS)))
+ID_RESULTS := $(addprefix data/id/,$(addsuffix .json,$(SCENE_IDS)))
+
+EFF_PNG := plots/efficiency.png
+
+# 能谱图成对出图：无后缀为从零起的线性纵轴，_log 后缀为对数纵轴。
+# 效率曲线、响应矩阵、分辨率与线性度诊断图不属能谱图，保持单张。
+CAL_PNGS := $(addprefix plots/cal/,$(addsuffix .png,$(CAL_IDS)))
+CAL_LOG_PNGS := $(addprefix plots/cal/,$(addsuffix _log.png,$(CAL_IDS)))
+SPECTRA_PNGS := $(addprefix plots/spectra/,$(addsuffix .png,$(SCENE_IDS)))
+SPECTRA_LOG_PNGS := $(addprefix plots/spectra/,$(addsuffix _log.png,$(SCENE_IDS)))
+CAL_FIT_PNGS := $(addprefix plots/calibration/,$(addsuffix _fit.png,$(CAL_IDS)))
+CAL_FIT_LOG_PNGS := $(addprefix plots/calibration/,$(addsuffix _fit_log.png,$(CAL_IDS)))
+RESOLUTION_PNGS := plots/calibration/resolution.png \
+	plots/calibration/resolution_relative.png \
+	plots/calibration/resolution_deviation.png
+LINEARITY_PNG := plots/calibration/linearity.png
+CAL_DIAG_PNGS := $(RESOLUTION_PNGS) $(LINEARITY_PNG)
+# 刻度绘图同时出 PNG 与矢量 PDF。拟合图横轴按拟合窗口自适应道址，
+# 不铺到多道系统全轴；两种格式的绘图命令相同，仅输出扩展名不同。
+CAL_FIT_PDFS := $(addprefix plots/calibration/,$(addsuffix _fit.pdf,$(CAL_IDS)))
+CAL_FIT_LOG_PDFS := $(addprefix plots/calibration/,$(addsuffix _fit_log.pdf,$(CAL_IDS)))
+RESOLUTION_PDFS := plots/calibration/resolution.pdf plots/calibration/resolution_relative.pdf plots/calibration/resolution_deviation.pdf
+LINEARITY_PDF := plots/calibration/linearity.pdf
+CAL_DIAG_PDFS := $(RESOLUTION_PDFS) $(LINEARITY_PDF)
+MODEL_BASIC := shape_a shape_nu shape_m shape_shift pearson4_family response_matrix efficiency_fit
+ARTICLE_KINDS := mlem_convergence article_deconvolution
+MODEL_PNGS := $(addprefix plots/model/,$(addsuffix .png,$(MODEL_BASIC)))
+ARTICLE_PNGS := $(addprefix plots/model/,$(addsuffix .png,$(ARTICLE_KINDS)))
+DECONV_RAW_PNGS := $(foreach s,$(SCENE_IDS),plots/deconv/$(s)_1_raw.png)
+DECONV_RAW_LOG_PNGS := $(foreach s,$(SCENE_IDS),plots/deconv/$(s)_1_raw_log.png)
+DECONV_OVERLAY_PNGS := $(foreach s,$(SCENE_IDS),plots/deconv/$(s)_2_overlay.png)
+DECONV_OVERLAY_LOG_PNGS := $(foreach s,$(SCENE_IDS),plots/deconv/$(s)_2_overlay_log.png)
+DECONV_TRUTH_PNGS := $(foreach s,$(SCENE_IDS),plots/deconv/$(s)_3_truth.png)
+DECONV_PNGS := $(DECONV_RAW_PNGS) $(DECONV_OVERLAY_PNGS) $(DECONV_TRUTH_PNGS)
+DECONV_LOG_PNGS := $(DECONV_RAW_LOG_PNGS) $(DECONV_OVERLAY_LOG_PNGS)
+IDENTIFY_PNGS := $(addprefix plots/identify/,$(addsuffix .png,$(SCENE_IDS)))
+IDENTIFY_LOG_PNGS := $(addprefix plots/identify/,$(addsuffix _log.png,$(SCENE_IDS)))
+REPORT := results/pipeline_report.txt
+
+$(shell mkdir -p data/cal data/fit data/model data/scenes data/peaks data/deconv data/id \
+	plots/cal plots/calibration plots/model plots/spectra plots/deconv plots/identify results)
+
+.PHONY: all help clean dirs \
+	import import-curve import-calibration import-scenes import_draw \
+	simulation sim-curve sim-calibration sim-scenes simulation_draw \
+	plot-efficiency plot-calibration plot-spectra \
+	calibration fit-calibration model \
+	calibration_draw plot-fit plot-resolution plot-linearity plot-model \
+	deconvolve plot-deconvolve plot-article identify plot-identify \
+	report verify
+
+all: import_draw calibration calibration_draw deconvolve plot-deconvolve \
+	plot-article identify plot-identify report verify
+
+help:
+	@echo "CZT 能谱四阶段流水线，WSL Linux 环境，GNU make 4.3 以上"
+	@echo "能谱输入为 data/Geant4sim 下的 Geant4 hSmear 谱，本项目不产生模拟谱"
+	@echo ""
+	@echo "运行  make all                 按依赖顺序生成全部数据、图与报告"
+	@echo "      make PYTHON=/path/python3 all   指定解释器"
+	@echo ""
+	@echo "第一部分 外部 Geant4 谱导入  本项目不再做蒙特卡洛模拟"
+	@echo "  输入  data/Geant4sim/<核素>_3MeV.csv 与 <核素>.meta.json"
+	@echo "        外部谱 3000 道每道 1 keV，重采样到 6000 道每道 0.5 keV"
+	@echo "        并统一乘 config/geant4.json 的 mca_scale_factor 2.15"
+	@echo "        以及 efficiency_curve.csv，均为只读外部数据"
+	@echo "  配置  config/geant4.json，含目录、文件变体、核素名映射与效率列映射"
+	@echo "  import            只产数据文件，校验能量轴、缩放并线性叠加混合谱"
+	@echo "    产物  data/model/efficiency.csv"
+	@echo "          data/cal/*.csv 与 data/cal/*.truth.json"
+	@echo "          data/scenes/*.csv 与 data/scenes/*.truth.json"
+	@echo "  分步  import-curve        Geant4 效率曲线插值"
+	@echo "        import-calibration  单核素刻度谱导入"
+	@echo "        import-scenes       单核素谱与线性叠加的混合谱"
+	@echo "  兼容  simulation 与 sim-* 等旧目标名仍可用，语义同为导入"
+	@echo ""
+	@echo "第一部分 外部谱绘图"
+	@echo "  能谱图横轴为道址 0 至 6000，纵轴为 count；诊断图横轴保留 keV"
+	@echo "  import_draw      只产绘图，先补齐 import 的数据文件"
+	@echo "    产物  plots/efficiency.png"
+	@echo "          plots/cal/<id>.png 与 <id>_log.png            线性与对数"
+	@echo "          plots/spectra/<id>.png 与 <id>_log.png        线性与对数"
+	@echo "  分步  plot-efficiency    效率变化曲线图"
+	@echo "        plot-calibration   刻度能谱图"
+	@echo "        plot-spectra       场景能谱图"
+	@echo ""
+	@echo "第二部分 刻度数据"
+	@echo "  输入  data/cal/*.csv  四个刻度核素 241Am、57Co、137Cs、60Co 的谱 x,y 数据"
+	@echo "  calibration      只产数据文件，不产生任何图"
+	@echo "    产物  data/fit/*.json                 逐个核素的峰形拟合结果"
+	@echo "          data/fit/calibration_points.csv 逐条刻度线与标准不确定度"
+	@echo "          data/model/response_matrix.npy  解析响应矩阵"
+	@echo "          data/model/energy_response.json 能量刻度与峰形系数"
+	@echo "          data/model/efficiency_fit.json  效率拟合"
+	@echo "  分步  fit-calibration    对刻度能谱拟合，输出峰中心与不确定度"
+	@echo "        model              汇总拟合结果，输出刻度样点表与响应矩阵"
+	@echo ""
+	@echo "第二部分 刻度绘图  全部数据点带误差棒，PNG 与矢量 PDF 各一版"
+	@echo "  calibration_draw 逐个核素拟合图、分辨率图、线性度图与响应模型图"
+	@echo "    产物  plots/calibration/241Am_fit.png 与 241Am_fit_log.png 等四组"
+	@echo "          同名 .pdf 为矢量版；拟合图横轴按拟合窗口自适应道址，"
+	@echo "          只显示参与拟合的道，不铺到 6000 道全轴"
+	@echo "          plots/calibration/resolution.png            半高宽与能量"
+	@echo "          plots/calibration/resolution_relative.png   相对分辨率与能量"
+	@echo "          plots/calibration/resolution_deviation.png  半高宽与模型之差"
+	@echo "          plots/calibration/linearity.png             能量刻度残差"
+	@echo "          四张刻度诊断图同样各有一份同名 .pdf"
+	@echo "          plots/model/*.png                           峰形系数与响应矩阵"
+	@echo "  分步  plot-fit          四个核素的谱数据点与拟合曲线"
+	@echo "        plot-resolution   三张能量分辨率图"
+	@echo "        plot-linearity    线性度残差图"
+	@echo "        plot-model         峰形系数、峰形族、响应矩阵与效率刻度"
+	@echo ""
+	@echo "第三部分 解谱与识别"
+	@echo "  deconvolve       MLEM 解谱，data/peaks/*.csv 谱表"
+	@echo "  plot-deconvolve  每个场景五张图，解谱前与原谱叠加各出线性、对数两版，"
+	@echo "                  主横轴为能量 keV、顶部附道址副轴，逐峰标出能量值，"
+	@echo "                  低能密集区用引线指回峰位；另加真值对比散点图一张"
+	@echo "  plot-article     MLEM 收敛与论文双线解卷积效果图"
+	@echo "  identify         核素识别，data/id/*.json，识别库按应用场景标签筛选"
+	@echo "  plot-identify    每个场景线性与对数两张图，标真实核素、反推核素、"
+	@echo "                  置信度与强度"
+	@echo ""
+	@echo "识别库配置"
+	@echo "  config/nuclides.json 为数据层全库，每条记录带 applications 标签。"
+	@echo "  识别层按标签取子集，并剔除 511 keV 共享线、低能线与超出能量轴的线。"
+	@echo "  config/scenes.json 的 default_applications 为默认标签组，混合场景"
+	@echo "  按成分核素用 applications 字段显式指定，改动配置即重生成 data/id/*.json。"
+	@echo "  临时对照  直接调用 scripts/step_identify.py，用 --applications"
+	@echo "              传入逗号分隔标签，或用 --all-applications 取全库"
+	@echo "  能量轴    config/pipeline.json 的 energy_axis，响应矩阵与绘图共用"
+	@echo ""
+	@echo "辅助目标"
+	@echo "  report           汇总报告 results/pipeline_report.txt"
+	@echo "  verify           检查全部产物格式与识别结果"
+	@echo "  export-spectra   已生成能谱另存为 SPE、CSV、TXT、JSON 四种格式"
+	@echo "  clean            清空生成的数据、图与报告，保留源码与配置"
+	@echo ""
+	@echo "阶段输入输出格式"
+	@echo "  拟合      两列谱 CSV 的 x,y 数据，得到拟合 JSON 的峰中心值"
+	@echo "  刻度      多个拟合 JSON 与已知能量、源强，得到响应矩阵与效率拟合"
+	@echo "  解谱      响应矩阵与测量能谱，得到谱表，即峰位置与 count 数"
+	@echo "  核素识别  谱表，得到核素、置信度与探测强度"
+	@echo ""
+	@echo "更换外部谱时在 config/geant4.json 里改目录、文件变体与核素名映射，"
+	@echo "谱的道宽与道数须与 config/pipeline.json 的能量轴一致，刻度提示能量"
+	@echo "见 config/calibration.json。"
+	@echo ""
+	@echo "完整格式清单见 results/pipeline_report.txt 或执行"
+	@echo "  $(PYTHON) -c 'from specpipe import io;print(io.format_schema())'"
+
+dirs:
+	@mkdir -p data/cal data/fit data/model data/scenes data/peaks data/deconv data/id \
+		plots/cal plots/calibration plots/model plots/spectra plots/deconv plots/identify results
+
+# ------------------------------------------------- 第一部分 外部谱导入 只产文件
+
+# 效率曲线由 Geant4 表插值得到，是刻度谱与场景谱共用的输入。
+$(EFF_CURVE): $(CFG) $(G4_EFF) $(ALGO_SRC) scripts/step_import.py | dirs
+	$(PYTHON) scripts/step_import.py --kind curve --out $@
+
+# 一次运行同时写出谱 CSV 与同名真值 JSON。GNU make 4.3 的分组模式规则保证
+# 两个文件只触发一次 recipe，其中任一缺失时两者一并重建。
+data/cal/%.csv data/cal/%.truth.json &: $(CFG) $(EFF_CURVE) $(G4_SRC) $(ALGO_SRC) scripts/step_import.py | dirs
+	$(PYTHON) scripts/step_import.py --kind calibration --id $* --out data/cal/$*.csv
+
+data/scenes/%.csv data/scenes/%.truth.json &: $(CFG) $(EFF_CURVE) $(G4_SRC) $(ALGO_SRC) scripts/step_import.py | dirs
+	$(PYTHON) scripts/step_import.py --kind scene --id $* --out data/scenes/$*.csv
+
+import-curve: $(EFF_CURVE)
+
+import-calibration: $(CAL_SPECTRA) $(CAL_TRUTHS)
+
+import-scenes: $(SCENE_SPECTRA) $(SCENE_TRUTHS)
+
+import: import-curve import-calibration import-scenes
+
+# 兼容旧步骤名，语义已改为导入外部谱，不做模拟。
+sim-curve: import-curve
+sim-calibration: import-calibration
+sim-scenes: import-scenes
+simulation: import
+
+# ------------------------------------------------- 第一部分 外部谱绘图 只产图
+
+$(EFF_PNG): $(EFF_CURVE) $(LIB_SRC) scripts/plot_simulation.py | dirs
+	$(PYTHON) scripts/plot_simulation.py --kind efficiency --out $@
+
+$(CAL_PNGS): plots/cal/%.png: data/cal/%.csv data/cal/%.truth.json $(LIB_SRC) scripts/plot_simulation.py | dirs
+	$(PYTHON) scripts/plot_simulation.py --kind calibration --id $* --scale linear --out $@
+
+$(CAL_LOG_PNGS): plots/cal/%_log.png: data/cal/%.csv data/cal/%.truth.json $(LIB_SRC) scripts/plot_simulation.py | dirs
+	$(PYTHON) scripts/plot_simulation.py --kind calibration --id $* --scale log --out $@
+
+$(SPECTRA_PNGS): plots/spectra/%.png: data/scenes/%.csv $(LIB_SRC) scripts/plot_simulation.py | dirs
+	$(PYTHON) scripts/plot_simulation.py --kind scene --id $* --scale linear --out $@
+
+$(SPECTRA_LOG_PNGS): plots/spectra/%_log.png: data/scenes/%.csv $(LIB_SRC) scripts/plot_simulation.py | dirs
+	$(PYTHON) scripts/plot_simulation.py --kind scene --id $* --scale log --out $@
+
+plot-efficiency: $(EFF_PNG)
+
+plot-calibration: $(CAL_PNGS) $(CAL_LOG_PNGS)
+
+plot-spectra: $(SPECTRA_PNGS) $(SPECTRA_LOG_PNGS)
+
+import_draw: import plot-efficiency plot-calibration plot-spectra
+
+simulation_draw: import_draw
+
+# ------------------------------------------------- 第二部分 刻度数据 只产文件
+
+data/fit/%.json: data/cal/%.csv $(CFG) $(ALGO_SRC) scripts/step_fit.py | dirs
+	$(PYTHON) scripts/step_fit.py --in $< --out $@ --id $*
+
+fit-calibration: $(CAL_FITS)
+
+# 刻度脚本一次写出四个文件，用分组目标保证只触发一次 recipe。
+$(RESPONSE) $(ENERGY_RESPONSE) $(EFF_FIT) $(CAL_POINTS) &: $(CAL_FITS) $(CFG) $(ALGO_SRC) scripts/step_calibrate.py | dirs
+	$(PYTHON) scripts/step_calibrate.py --outdir data/model
+
+model: $(RESPONSE) $(ENERGY_RESPONSE) $(EFF_FIT) $(CAL_POINTS)
+
+calibration: fit-calibration model
+
+# ------------------------------------------------- 第二部分 刻度绘图 只产图
+
+$(CAL_FIT_PNGS): plots/calibration/%_fit.png: data/cal/%.csv data/fit/%.json $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind fit --id $* --scale linear --out $@
+
+$(CAL_FIT_LOG_PNGS): plots/calibration/%_fit_log.png: data/cal/%.csv data/fit/%.json $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind fit --id $* --scale log --out $@
+
+$(RESOLUTION_PNGS): plots/calibration/%.png: $(CAL_POINTS) $(ENERGY_RESPONSE) $(CFG) $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind $* --out $@
+
+$(CAL_FIT_PDFS): plots/calibration/%_fit.pdf: data/cal/%.csv data/fit/%.json $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind fit --id $* --scale linear --out $@
+
+$(CAL_FIT_LOG_PDFS): plots/calibration/%_fit_log.pdf: data/cal/%.csv data/fit/%.json $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind fit --id $* --scale log --out $@
+
+$(RESOLUTION_PDFS): plots/calibration/%.pdf: $(CAL_POINTS) $(ENERGY_RESPONSE) $(CFG) $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind $* --out $@
+
+$(LINEARITY_PDF): $(CAL_POINTS) $(ENERGY_RESPONSE) $(CFG) $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind linearity --out $@
+
+$(LINEARITY_PNG): $(CAL_POINTS) $(ENERGY_RESPONSE) $(CFG) $(LIB_SRC) scripts/plot_calibration.py | dirs
+	$(PYTHON) scripts/plot_calibration.py --kind linearity --out $@
+
+$(MODEL_PNGS): plots/model/%.png: $(RESPONSE) $(ENERGY_RESPONSE) $(EFF_FIT) $(EFF_CURVE) $(LIB_SRC) scripts/plot_model.py | dirs
+	$(PYTHON) scripts/plot_model.py --kind $* --out $@
+
+plot-fit: $(CAL_FIT_PNGS) $(CAL_FIT_LOG_PNGS) $(CAL_FIT_PDFS) $(CAL_FIT_LOG_PDFS)
+
+plot-resolution: $(RESOLUTION_PNGS) $(RESOLUTION_PDFS)
+
+plot-linearity: $(LINEARITY_PNG) $(LINEARITY_PDF)
+
+plot-model: $(MODEL_PNGS)
+
+calibration_draw: calibration plot-fit plot-resolution plot-linearity plot-model
+
+# ---------------------------------------------------------------- 阶段三 解谱
+
+data/peaks/%.csv: data/scenes/%.csv $(RESPONSE) $(ALGO_SRC) scripts/step_deconvolve.py | dirs
+	$(PYTHON) scripts/step_deconvolve.py --scene $*
+
+deconvolve: $(PEAK_TABLES)
+
+$(DECONV_RAW_PNGS): plots/deconv/%_1_raw.png: data/peaks/%.csv $(LIB_SRC) scripts/plot_deconvolve.py | dirs
+	$(PYTHON) scripts/plot_deconvolve.py --scene $* --panel 1 --scale linear --out $@
+
+$(DECONV_RAW_LOG_PNGS): plots/deconv/%_1_raw_log.png: data/peaks/%.csv $(LIB_SRC) scripts/plot_deconvolve.py | dirs
+	$(PYTHON) scripts/plot_deconvolve.py --scene $* --panel 1 --scale log --out $@
+
+$(DECONV_OVERLAY_PNGS): plots/deconv/%_2_overlay.png: data/peaks/%.csv $(LIB_SRC) scripts/plot_deconvolve.py | dirs
+	$(PYTHON) scripts/plot_deconvolve.py --scene $* --panel 2 --scale linear --out $@
+
+$(DECONV_OVERLAY_LOG_PNGS): plots/deconv/%_2_overlay_log.png: data/peaks/%.csv $(LIB_SRC) scripts/plot_deconvolve.py | dirs
+	$(PYTHON) scripts/plot_deconvolve.py --scene $* --panel 2 --scale log --out $@
+
+$(DECONV_TRUTH_PNGS): plots/deconv/%_3_truth.png: data/peaks/%.csv $(LIB_SRC) scripts/plot_deconvolve.py | dirs
+	$(PYTHON) scripts/plot_deconvolve.py --scene $* --panel 3 --out $@
+
+plot-deconvolve: $(DECONV_PNGS) $(DECONV_LOG_PNGS)
+
+# 论文方法复现图依赖解谱产物，不放在刻度绘图里。
+$(ARTICLE_PNGS): plots/model/%.png: data/peaks/single_57Co.csv $(LIB_SRC) scripts/plot_model.py | dirs
+	$(PYTHON) scripts/plot_model.py --kind $* --out $@
+
+plot-article: $(ARTICLE_PNGS)
+
+# ---------------------------------------------------------------- 阶段四 识别
+
+data/id/%.json: data/peaks/%.csv $(EFF_FIT) $(CFG) $(ALGO_SRC) scripts/step_identify.py | dirs
+	$(PYTHON) scripts/step_identify.py --scene $* --out $@
+
+identify: $(ID_RESULTS)
+
+$(IDENTIFY_PNGS): plots/identify/%.png: data/id/%.json data/scenes/%.csv $(LIB_SRC) scripts/plot_identify.py | dirs
+	$(PYTHON) scripts/plot_identify.py --scene $* --scale linear --out $@
+
+$(IDENTIFY_LOG_PNGS): plots/identify/%_log.png: data/id/%.json data/scenes/%.csv $(LIB_SRC) scripts/plot_identify.py | dirs
+	$(PYTHON) scripts/plot_identify.py --scene $* --scale log --out $@
+
+plot-identify: $(IDENTIFY_PNGS) $(IDENTIFY_LOG_PNGS)
+
+# ---------------------------------------------------------------- 报告与核验
+
+$(REPORT): $(ID_RESULTS) $(EFF_CURVE) $(ENERGY_RESPONSE) $(EFF_FIT) $(LIB_SRC) scripts/report.py | dirs
+	$(PYTHON) scripts/report.py --out $@
+
+report: $(REPORT)
+
+# verify 会逐项检查绘图文件是否齐全，因此必须等全部绘图目标完成后再跑。
+# 只依赖 report 时，make -j 并行会让核验先于部分绘图 job 结束，误报文件缺失。
+verify: $(REPORT) import_draw calibration_draw plot-article \
+	plot-deconvolve plot-identify
+	$(PYTHON) scripts/verify.py
+
+# 把已生成的能谱另存为四种格式，不改动原始谱，也不参与 all 的依赖链。
+# SPE 段落结构、CRLF 行尾与逐道右对齐计数以实测 GammaSense 文件为准。
+$(EXPORT_MANIFEST): scripts/export_spectra.py $(EXPORT_SRC)
+	$(PYTHON) scripts/export_spectra.py --root $(CURDIR) --out $(CURDIR)/$(EXPORT_DIR)
+
+export-spectra: $(EXPORT_MANIFEST)
+	@echo "能谱已导出到 $(EXPORT_DIR)，格式 Spe、csv、txt、json"
+
+.PHONY: export-spectra
+
+clean:
+	rm -f data/cal/*.csv data/cal/*.json data/fit/*.json data/fit/*.csv data/model/* \
+		data/scenes/*.csv data/scenes/*.json data/peaks/*.csv \
+		data/deconv/*.csv data/id/*.json
+	rm -f plots/cal/*.png plots/calibration/*.png plots/calibration/*.pdf \
+		plots/model/*.png plots/spectra/*.png plots/deconv/*.png \
+		plots/identify/*.png plots/efficiency.png
+	rm -f results/*.txt
+	rm -rf $(EXPORT_DIR)
+	@echo "生成产物已清空，源码与配置保留"
