@@ -160,7 +160,9 @@ private:
         QLineSeries *total = nullptr;
     };
     QVector<QPair<int, int> > collectFitRois() const;
-    void startRoiFitBatch(const QVector<QPair<int, int> > &rois);
+    void startRoiFitBatch(const QVector<QPair<int, int> > &rois,
+                          bool silent = false);
+    void requestLiveFitRefresh();
     void dispatchNextFit();
     void clearFitCurves();
     void appendFitCurve(const RoiFitRecord &rec);
@@ -283,6 +285,13 @@ private:
     // 每个感兴趣区域一张结果卡片，贴在该区域旁边
     QVector<QLabel *> m_fitLabels;
     bool isFitting = false;
+
+    // 采集期间按最近一次拟合的区域逐帧静默重算，整批完成后一次替换显示
+    QVector<QPair<int, int> > m_liveFitRois;
+    QVector<RoiFitRecord> m_fitRefreshBackup;
+    bool m_fitSilent = false;
+    bool m_liveFitEnabled = true;
+    QAction *m_liveFitAction = nullptr;
 };
 
 #endif // MAINWINDOW_H

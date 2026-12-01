@@ -457,10 +457,21 @@ MainWindow::MainWindow(QWidget *parent)
     QAction *acqStopAct = acqMenu->addAction(QStringLiteral("停止采集"));
     acqMenu->addSeparator();
     QAction *stopCondMenuAct = acqMenu->addAction(QStringLiteral("自动停止条件…"));
+    m_liveFitAction = acqMenu->addAction(QStringLiteral("采集时实时刷新拟合"));
+    m_liveFitAction->setCheckable(true);
+    m_liveFitAction->setChecked(m_liveFitEnabled);
+    m_liveFitAction->setToolTip(
+        QStringLiteral("采集时每帧谱数据到达后，按原有区域重算拟合并更新曲线与结果卡片"));
     connect(acqStartAct, &QAction::triggered, this, &MainWindow::onStartClicked);
     connect(acqStopAct, &QAction::triggered, this, &MainWindow::onStopClicked);
     connect(stopCondMenuAct, &QAction::triggered,
             this, &MainWindow::onStopConditionSettings);
+    connect(m_liveFitAction, &QAction::triggered, this, [this](bool checked) {
+        m_liveFitEnabled = checked;
+        statusBar()->showMessage(checked
+            ? QStringLiteral("采集时实时刷新拟合已开启")
+            : QStringLiteral("采集时实时刷新拟合已关闭"), 5000);
+    });
 
     QMenu *viewMenu = menuBar()->addMenu(QStringLiteral("视图"));
     m_linearAction = viewMenu->addAction(QStringLiteral("线性坐标"));
@@ -1271,6 +1282,7 @@ void MainWindow::handleSpectrumData(const QByteArray &data)
     refreshNuclideMarks();
     updateThumbnail();
     syncYAxisPresentation();
+    requestLiveFitRefresh();
 }
 
 void MainWindow::handleDeviceInfo(const QByteArray &data)
@@ -1512,6 +1524,9 @@ void MainWindow::onClearClicked()
     isFitting = false;
     m_fitQueue.clear();
     m_fitRecords.clear();
+    m_liveFitRois.clear();
+    m_fitRefreshBackup.clear();
+    m_fitSilent = false;
     xFit.clear();
     yFit.clear();
     clearFitCurves();
@@ -1559,6 +1574,9 @@ void MainWindow::onReadSpeClicked()
         m_fitRecords.clear();
         m_fitQueue.clear();
         isFitting = false;
+        m_liveFitRois.clear();
+        m_fitRefreshBackup.clear();
+        m_fitSilent = false;
         clearFitCurves();
         clearFitResultCards();
         if (m_roiFitAction) m_roiFitAction->setEnabled(true);
@@ -1603,7 +1621,30 @@ void MainWindow::onRoiFitClicked()
     startRoiFitBatch(rois);
 }
 
-void MainWindow::startRoiFitBatch(const QVector<QPair<int, int> > &rois)
+/* 采集过程中每帧谱数据都会替换 m_data。拟合曲线与结果卡片若停留在首次
+   拟合的数值，峰高与净面积就不再随计数增长。这里按最近一次手动拟合的
+   区域重跑一批，结果整批到齐后统一替换显示。 */
+void MainWindow::requestLiveFitRefresh()
+{
+    if (!m_liveFitEnabled || !m_isCollecting) return;
+    if (isFitting || m_liveFitRois.isEmpty()) return;
+
+    // 采集刚开始时所选区域可能还没有计数，避免把已有结果换成失败记录
+    bool hasSignal = false;
+    for (const QPair<int, int> &r : m_liveFitRois) {
+        const int last = qMin(r.second, m_data.size() - 1);
+        for (int i = qMax(0, r.first); i <= last && !hasSignal; ++i) {
+            if (m_data.at(i) > 0.0) hasSignal = true;
+        }
+        if (hasSignal) break;
+    }
+    if (!hasSignal) return;
+
+    startRoiFitBatch(m_liveFitRois, true);
+}
+
+void MainWindow::startRoiFitBatch(const QVector<QPair<int, int> > &rois,
+                                  bool silent)
 {
     if (isFitting) return;
     QVector<QPair<int, int> > valid;
@@ -1612,19 +1653,28 @@ void MainWindow::startRoiFitBatch(const QVector<QPair<int, int> > &rois)
         if (r.first >= 0 && last - r.first + 1 >= 8) valid.append(r);
     }
     if (valid.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("感兴趣区域拟合"),
-                             QStringLiteral("所选区域内的有效道数不足，请重新框选。"));
+        if (!silent)
+            QMessageBox::warning(this, QStringLiteral("感兴趣区域拟合"),
+                                 QStringLiteral("所选区域内的有效道数不足，请重新框选。"));
         return;
     }
 
+    m_fitSilent = silent;
+    if (silent) {
+        // 静默重算期间保留原有曲线与卡片，等整批结果到齐后一次替换
+        m_fitRefreshBackup = m_fitRecords;
+    } else {
+        m_liveFitRois = valid;
+        clearFitCurves();
+        clearFitResultCards();
+        if (m_roiFitAction) m_roiFitAction->setEnabled(false);
+        statusBar()->showMessage(
+            QStringLiteral("开始逐个拟合 %1 个感兴趣区域").arg(valid.size()), 4000);
+    }
+
     m_fitRecords.clear();
-    clearFitCurves();
-    clearFitResultCards();
     m_fitQueue = valid;
     isFitting = true;
-    if (m_roiFitAction) m_roiFitAction->setEnabled(false);
-    statusBar()->showMessage(
-        QStringLiteral("开始逐个拟合 %1 个感兴趣区域").arg(valid.size()), 4000);
     dispatchNextFit();
 }
 
@@ -1633,10 +1683,28 @@ void MainWindow::dispatchNextFit()
     if (!isFitting) return;
     if (m_fitQueue.isEmpty()) {
         isFitting = false;
+        if (m_fitSilent) {
+            bool anyOk = false;
+            for (const RoiFitRecord &rec : m_fitRecords) {
+                if (rec.ok) { anyOk = true; break; }
+            }
+            m_fitSilent = false;
+            if (anyOk) {
+                m_fitRefreshBackup.clear();
+                rebuildFitCurves();
+                updateFitResultPanel();
+                refreshNuclideMarks();
+            } else {
+                // 全部失败时保留上一帧结果，不把卡片换成失败提示
+                m_fitRecords = m_fitRefreshBackup;
+                m_fitRefreshBackup.clear();
+            }
+            return;
+        }
         if (m_roiFitAction) m_roiFitAction->setEnabled(true);
         updateFitResultPanel();
         statusBar()->showMessage(
-            QStringLiteral("已完成 %1 个感兴趣区域的拟合，峰位与核素名显示在各区域旁边")
+            QStringLiteral("已完成 %1 个感兴趣区域的拟合，采集时按帧重算结果")
                 .arg(m_fitRecords.size()), 6000);
         return;
     }
@@ -1668,6 +1736,9 @@ void MainWindow::onCancelFittingClicked()
     isFitting = false;
     m_fitQueue.clear();
     m_fitRecords.clear();
+    m_liveFitRois.clear();
+    m_fitRefreshBackup.clear();
+    m_fitSilent = false;
     clearFitCurves();
     clearFitResultCards();
     xFit.clear();
@@ -1714,9 +1785,11 @@ void MainWindow::onFitFinished(bool success, const czt::FitResult& result, const
     }
 
     m_fitRecords.append(rec);
-    if (rec.ok) appendFitCurve(m_fitRecords.last());
-    updateFitResultPanel();
-    refreshNuclideMarks();
+    if (!m_fitSilent) {
+        if (rec.ok) appendFitCurve(m_fitRecords.last());
+        updateFitResultPanel();
+        refreshNuclideMarks();
+    }
     dispatchNextFit();
 }
 
@@ -1919,8 +1992,8 @@ void MainWindow::updateFitResultPanel()
         card->setStyleSheet(
             QStringLiteral(
                 "background: rgba(255,255,255,210); border: 1px solid #c8ced6;"
-                " border-left: 3px solid %1; border-radius: 4px;"
-                " padding: 4px; font-size: 10px;")
+                " border-left: 3px solid %1; border-radius: 5px;"
+                " padding: 7px 9px; font-size: 14px;")
                 .arg(QLatin1String(cardColors[i % 6])));
         card->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         QString html;
@@ -1928,12 +2001,17 @@ void MainWindow::updateFitResultPanel()
             html = QStringLiteral("<b>%1</b><br>%2")
                        .arg(roiRangeLabel(r.x1, r.x2)).arg(r.error);
         } else {
+            const QString areaText = r.area >= 1.0e5
+                ? QString::number(r.area, 'e', 2)
+                : QString::number(qint64(std::round(r.area)));
             html = QStringLiteral(
                        "<b>%1</b><br>峰 %2 道 / %3 keV<br>"
-                       "FWHM %4&nbsp;&nbsp;分辨率 %5%<br>核素 %6")
+                       "净面积 %4&nbsp;&nbsp;FWHM %5<br>"
+                       "分辨率 %6%&nbsp;&nbsp;核素 %7")
                        .arg(roiRangeLabel(r.x1, r.x2))
                        .arg(r.peak, 0, 'f', 1)
                        .arg(r.peakKeV, 0, 'f', 1)
+                       .arg(areaText)
                        .arg(r.fwhm, 0, 'f', 2)
                        .arg(r.resolution, 0, 'f', 2)
                        .arg(r.nuclide.isEmpty() ? QStringLiteral("未匹配") : r.nuclide);
@@ -1961,7 +2039,7 @@ void MainWindow::updateFitResultPanel()
             minY, qMin(peak.y() - double(chh) - 12.0, topRowY), maxY);
         double y = idealY;
         QRect placed;
-        for (int attempt = 0; attempt < 14; ++attempt) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
             const QRect candidate(int(x), int(y), cw, chh);
             bool clash = false;
             for (const QRect &o : occupied) {
@@ -2729,6 +2807,9 @@ void MainWindow::applyChannelCount(int channels)
     isFitting = false;
     m_fitQueue.clear();
     m_fitRecords.clear();
+    m_liveFitRois.clear();
+    m_fitRefreshBackup.clear();
+    m_fitSilent = false;
     xFit.clear();
     yFit.clear();
     clearFitCurves();

@@ -6,10 +6,11 @@
 # opengl32sw、mingwruntime 与 tools_mingw 组件解压合并得到，解压后需把
 # 5.14.2/mingw73_64/mkspecs/qconfig.pri 中的 QT_LICHECK 行注释掉，本脚本会自动处理。
 #
-# 运行方式，在 Git Bash 下二选一：
+# 运行方式，在 Git Bash 或 WSL 下均可：
 #   bash build_windows_portable.sh
 #   mingw32-make.exe -f Makefile portable
-# Windows 命令行下可双击 build.bat。
+# Windows 命令行下可双击 build.bat。WSL 下自动转交 Windows Git Bash，
+# 源码与构建产物都留在 WSL 目录。
 #
 # 源码包解压到任意目录都能构建，位置由脚本自身所在目录推导。以下环境变量可覆盖默认值：
 #   MCA_QT_SDK     Qt SDK 根目录
@@ -20,6 +21,33 @@
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# WSL 原生 bash 下 qmake 无法解析 UNC 工作目录，会触发路径断言。源码与产物
+# 都留在 WSL，这里只把执行权转交 Windows Git Bash，由它通过 UNC 路径读写
+# 同一套源码。Git Bash 自身的 /proc/version 是 MINGW64_NT，不会重复转交。
+if [ -r /proc/version ] && grep -qi microsoft /proc/version; then
+    win_bash=""
+    for cand in "/mnt/c/Program Files/Git/bin/bash.exe" \
+                /mnt/c/Users/*/.workbuddy/binaries/PortableGit/versions/*/bin/bash.exe; do
+        if [ -x "$cand" ]; then win_bash="$cand"; break; fi
+    done
+    if [ -z "$win_bash" ]; then
+        echo "未找到 Windows Git Bash，无法构建 Windows 绿色版"
+        exit 1
+    fi
+    # UNC 目录上 MSYS 的 mkdir -p 会逐级尝试创建 //wsl.localhost 而失败，
+    # 产物先写到 Windows 本地暂存目录，再复制回 WSL 的 dist。
+    stage_win=/e/_mca_wsl_out
+    stage_wsl=/mnt/e/_mca_wsl_out
+    mkdir -p "$stage_wsl"
+    unc_src="$(wslpath -w "$SRC" | tr '\\' '/')"
+    "$win_bash" -c "cd \"$unc_src\" && MCA_OUT_DIR=$stage_win/GammaSense_Windows_x64 MCA_ZIP_PATH=$stage_win/GammaSense_Windows_x64.zip bash build_windows_portable.sh" || exit $?
+    mkdir -p "$SRC/dist"
+    cp -a "$stage_wsl"/. "$SRC/dist/"
+    echo "绿色包已同步到 $SRC/dist"
+    exit 0
+fi
+
 SDK="${MCA_QT_SDK:-/e/_mca_qt_sdk/root}"
 BUILD="${MCA_BUILD_DIR:-/e/_mca_win_build}"
 OUT="${MCA_OUT_DIR:-$SRC/dist/GammaSense_Windows_x64}"
@@ -101,10 +129,14 @@ done
 cp "$SRC"/models/*.txt "$OUT/models/"
 cp "$SRC"/resources/GammaSense.png "$SRC"/resources/GammaSense.ico "$OUT/"
 
-# 说明文档随源码一起提供，内容变化时同步到输出目录，重复构建不会留下旧版说明。
-if [ -f "$SRC/使用说明.txt" ]; then
-    copy_if_changed "$SRC/使用说明.txt" "$OUT/使用说明.txt"
-fi
+# 说明文档随源码一起提供，仓库里叫 README 或使用说明.txt 都能识别，
+# 绿色包内统一写成 使用说明.txt，内容变化时同步，重复构建不留下旧版说明。
+for guide in "使用说明.txt" README; do
+    if [ -f "$SRC/$guide" ]; then
+        copy_if_changed "$SRC/$guide" "$OUT/使用说明.txt"
+        break
+    fi
+done
 
 # 生成启动脚本并打包，文本内容统一用 CRLF
 "$PYTHON" - "$(cygpath -w "$OUT")" "$(cygpath -w "$ZIP")" <<'PY'

@@ -3,11 +3,11 @@
 # 默认目标 portable 从本目录源码产出整套 Windows 绿色版，包含 exe、Qt 运行库、
 # 插件、模型表、图标、启动脚本、使用说明与同名压缩包。
 # 构建脚本 build_windows_portable.sh 需要 Git Bash 与 Qt 5.14.2 MinGW 7.3 SDK，
+# WSL 下会自动调用 Windows 侧 Git Bash 完成编译，再把产物回写到本目录的 dist。
 # SDK 默认解压在 /e/_mca_qt_sdk/root，可用 MCA_QT_SDK 覆盖。
 # 算法内核可脱离 Qt 单独编译，完整规则在 algo_src/Makefile。
 
 SHELL := /bin/sh
-IS_WSL := $(shell grep -qi microsoft /proc/version 2>/dev/null && echo yes || echo no)
 
 TARGETS := all algo lib check single single-check upstream-check \
 	python-check pipeline pipeline-help simdata dist clean
@@ -17,8 +17,6 @@ TARGETS := all algo lib check single single-check upstream-check \
 .DEFAULT_GOAL := portable
 
 portable:
-	@if [ "$(IS_WSL)" = yes ]; then \
-		echo "Windows 绿色版需在 Git Bash 下构建，WSL 下请执行 make algo 或 make check"; exit 1; fi
 	bash ./build_windows_portable.sh
 
 all: algo
@@ -33,6 +31,7 @@ help:
 	@echo "  Windows       double click build.bat"
 	@echo "  Git Bash      bash build_windows_portable.sh"
 	@echo "  Git Bash      mingw32-make.exe -f Makefile portable"
+	@echo "  WSL           bash build_windows_portable.sh  or  make portable"
 	@echo "  make portable is also the default goal"
 	@echo ""
 	@echo "Requires Qt 5.14.2 MinGW 7.3 64-bit SDK at /e/_mca_qt_sdk/root"

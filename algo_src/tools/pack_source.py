@@ -39,7 +39,7 @@ def required(names):
     must = [
         "Makefile", "GammaSense.pro", "GammaSense.qrc", "GammaSense.rc",
         "main.cpp", "mainwindow.cpp", "specpipe.c", "specpipe.h",
-        "build_windows_portable.sh", "build.bat", "使用说明.txt",
+        "build_windows_portable.sh", "build.bat",
         "models/activity.txt", "models/sp_efficiency.txt",
         "resources/GammaSense.png", "resources/GammaSense.ico",
         "resources/tabler-refresh.png", "resources/tabler-activity.png",
@@ -47,6 +47,8 @@ def required(names):
         "algo_src/Makefile", "algo_src/c_port/include/specpipe.h",
     ]
     missing = [m for m in must if m not in names]
+    if "使用说明.txt" not in names and "README" not in names:
+        missing.append("使用说明.txt 或 README")
     if missing:
         raise SystemExit("源码包缺少必需文件: " + ", ".join(missing))
 
