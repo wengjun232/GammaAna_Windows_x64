@@ -5,11 +5,12 @@
    模型参数、刻度结果存取，以及响应矩阵的文件读出接口都集中在这个窗口，
    主界面的分析面板不再出现刻度操作。算法引擎由主窗口创建并共享，刻度
    结果直接写入同一个上下文，解谱与识别立即使用新的响应矩阵。
-   右侧图形区叠加显示全部导入谱及其峰拟合曲线，并按刻度结果绘制分辨率、
-   能量线性与峰形参数的响应曲线。 */
+   右侧图形区叠加显示全部导入谱及其峰拟合曲线，另一页签给出刻度点的
+   道址与能量散点图及拟合直线。 */
 
 #include <QChartView>
 #include <QColor>
+#include <QPointF>
 #include <QDialog>
 #include <QString>
 #include <QStringList>
@@ -29,6 +30,7 @@ class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
+class QSpinBox;
 class QTableWidget;
 class QTabWidget;
 class QTimer;
@@ -40,6 +42,10 @@ struct CalibrationEntry {
     QVector<double> raw;
     QVector<double> fitCurve;       // 刻度完成后该谱的峰拟合曲线，6000 道
     QVector<SpFitRow> fitRows;      // 该谱各拟合峰的参数
+    double peakEnergy = 0.0;        // 用于求能量标度的标称能量 keV
+    int peakLo = 0;                 // 用于求能量标度的峰道址区间
+    int peakHi = 0;
+    double peakChannel = 0.0;       // 区间内实测峰中心的道址
     int points = 0;
 };
 
@@ -60,6 +66,9 @@ signals:
 
 private slots:
     void onAxisChanged();
+    void onReadMappingFile();
+    void onReadMappingDir();
+    void onDeriveScaleFromPeaks();
     void onBrowseCalPath();
     void onBrowseModelDir();
     void onImportCal();
@@ -84,6 +93,9 @@ private:
     void printLine(const QString &line);
     QVector<double> providerSpectrum() const;
     QVector<double> loadSpectrumFile(const QString &path, bool *ok) const;
+    bool readMappingFromPaths(const QStringList &paths, QString *err);
+    bool deriveScaleFromPeaks(QString *err);
+    QVector<QPointF> calibrationPoints(QVector<int> *indices = nullptr) const;
     void addEntry(const QVector<double> &raw, const QString &source);
     void clearFitResults();
 
@@ -107,8 +119,10 @@ private:
     QLineEdit *m_calPathEdit = nullptr;
 
     QLineEdit *m_nuclideEdit = nullptr;
+    QDoubleSpinBox *m_peakEnergy = nullptr;
+    QSpinBox *m_peakLo = nullptr;
+    QSpinBox *m_peakHi = nullptr;
     QListWidget *m_calList = nullptr;
-    QLabel *m_calSummary = nullptr;
     QPushButton *m_btnImportCal = nullptr;
     QPushButton *m_btnRunCal = nullptr;
 

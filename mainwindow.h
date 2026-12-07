@@ -99,6 +99,7 @@ private slots:
     void onEnergyAxisToggled(bool enabled);
     void syncAxisMode();
     void updateAcquisitionBar();
+    void updateAcquisitionActions();
     void onRoiSelected(int x1, int x2);
     void onFitRequested(int x1, int x2);
     void onStatisticsRequested(int x1, int x2);
@@ -265,11 +266,18 @@ private:
     QComboBox *m_portBox;
     QAction *m_openCloseAction = nullptr;
     QAction *m_roiFitAction = nullptr;
+    QAction *m_startAction = nullptr;
+    QAction *m_stopAction = nullptr;
+    QAction *m_acqStartAction = nullptr;
+    QAction *m_acqStopAction = nullptr;
     QLabel *m_portStatus;
 
     float k1 = 0, b1 = 0, k2 = 0, b2 = 0;
     QTimer *timerQuery;
     QTimer *timerReadSpectrum;
+    // 实时读谱的应答等待状态，避免 1 秒周期内重复发命令
+    bool m_spectrumReadPending = false;
+    QElapsedTimer m_spectrumReadElapsed;
     void queryInfo();
 
     bool readSpe(const QString& path, QVector<double>& counts);

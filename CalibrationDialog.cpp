@@ -36,7 +36,10 @@
 #include <QPointF>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QScatterSeries>
+#include <QSpinBox>
+#include <QFrame>
 #include <QStringListModel>
 #include <QTableWidgetItem>
 #include <QTableWidget>
@@ -102,6 +105,52 @@ void setChartFrame(QChart *chart)
     chart->setMargins(QMargins(0, 0, 0, 0));
 }
 
+double medianValue(QVector<double> v)
+{
+    if (v.isEmpty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const int n = v.size();
+    return (n % 2) ? v.at(n / 2) : 0.5 * (v.at(n / 2 - 1) + v.at(n / 2));
+}
+
+/* 在用户指定的道址区间内扣除两端线性本底，再用净计数重心求峰中心。
+   重心只取净计数高于峰值一成的位置，避免远端本底把中心拉偏。 */
+double estimatePeakChannel(const QVector<double> &raw, int lo, int hi, bool *ok)
+{
+    if (ok) *ok = false;
+    const int n = raw.size();
+    lo = qMax(0, lo);
+    hi = qMin(n - 1, hi);
+    if (n < 12 || hi - lo < 5) return 0.0;
+    const int width = qMax(3, (hi - lo + 1) / 10);
+    QVector<double> left, right;
+    for (int i = lo; i < qMin(hi + 1, lo + width); ++i) left.append(raw.at(i));
+    for (int i = qMax(lo, hi - width + 1); i <= hi; ++i) right.append(raw.at(i));
+    const double b0 = medianValue(left);
+    const double b1 = medianValue(right);
+    QVector<double> net(hi - lo + 1, 0.0);
+    double peak = 0.0;
+    for (int i = lo; i <= hi; ++i) {
+        const double t = double(i - lo) / double(hi - lo);
+        const double bg = b0 + (b1 - b0) * t;
+        const double v = qMax(0.0, raw.at(i) - bg);
+        net[i - lo] = v;
+        peak = qMax(peak, v);
+    }
+    if (!(peak > 0.0)) return 0.0;
+    double sum = 0.0;
+    double weighted = 0.0;
+    for (int i = lo; i <= hi; ++i) {
+        const double v = net.at(i - lo);
+        if (v < 0.10 * peak) continue;
+        sum += v;
+        weighted += double(i) * v;
+    }
+    if (!(sum > 0.0)) return 0.0;
+    if (ok) *ok = true;
+    return weighted / sum;
+}
+
 }  // namespace
 
 CalibrationDialog::CalibrationDialog(SpectrumEngine *engine, QWidget *parent)
@@ -109,7 +158,7 @@ CalibrationDialog::CalibrationDialog(SpectrumEngine *engine, QWidget *parent)
 {
     setWindowFlags(this->windowFlags() & ~Qt::WindowContextHelpButtonHint);
     setWindowTitle(QStringLiteral("能量刻度"));
-    resize(1100, 780);
+    resize(1360, 900);
     buildUi();
 
     m_plotTimer = new QTimer(this);
@@ -139,10 +188,11 @@ CalibrationDialog::CalibrationDialog(SpectrumEngine *engine, QWidget *parent)
     refreshResponseUi();
     refreshAllCharts();
     m_plotTimer->stop();
-    note(QStringLiteral("已载入 %1，效率曲线 %2")
+    note(QStringLiteral("道址能量映射已就绪，满量程 %1 keV；响应矩阵为 %2，效率曲线 %3 保持原值")
+             .arg(m_engine->fullScaleKeV(), 0, 'f', 1)
              .arg(m_engine->responseSummary())
              .arg(m_engine->efficiencySource()));
-    printLine(QStringLiteral("能量刻度窗口已就绪；不做刻度也可直接使用内置默认响应矩阵"));
+    printLine(QStringLiteral("能量刻度窗口已就绪；道址能量映射与响应矩阵更新分开操作"));
 }
 
 CalibrationDialog::~CalibrationDialog() = default;
@@ -162,33 +212,36 @@ void CalibrationDialog::buildUi()
     QHBoxLayout *body = new QHBoxLayout();
     body->setSpacing(8);
 
-    QWidget *leftPanel = new QWidget(this);
-    leftPanel->setFixedWidth(388);
+    /* 左栏内容改成可滚动面板，窗口高度不足时文字与输入框按原尺寸显示，
+       不再被布局压缩成几像素高的窄条。 */
+    QScrollArea *leftScroll = new QScrollArea(this);
+    leftScroll->setObjectName(QStringLiteral("calLeftScroll"));
+    leftScroll->setWidgetResizable(true);
+    leftScroll->setFrameShape(QFrame::NoFrame);
+    leftScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    leftScroll->setFixedWidth(440);
+    QWidget *leftPanel = new QWidget(leftScroll);
+    leftScroll->setWidget(leftPanel);
     QVBoxLayout *leftLayout = new QVBoxLayout(leftPanel);
-    leftLayout->setContentsMargins(0, 0, 0, 0);
+    leftLayout->setContentsMargins(0, 0, 6, 0);
     leftLayout->setSpacing(10);
 
-    // 响应矩阵：只有一个来源说明与一个文件读出接口
-    QGroupBox *respBox = new QGroupBox(QStringLiteral("响应矩阵"), this);
-    QVBoxLayout *resp = new QVBoxLayout(respBox);
-    resp->setContentsMargins(8, 6, 8, 6);
-    resp->setSpacing(4);
+    // 道址与能量映射。本轮刻度只建立满量程、零点与各道数下的每道能量关系，
+    // 不读取源活度，也不改动效率曲线与响应矩阵。
+    QGroupBox *mapBox = new QGroupBox(QStringLiteral("道址与能量映射"), this);
+    QVBoxLayout *map = new QVBoxLayout(mapBox);
+    map->setContentsMargins(8, 6, 8, 6);
+    map->setSpacing(4);
 
-//    m_responseLabel = new QLabel(respBox);
-//    m_responseLabel->setObjectName(QStringLiteral("responseLabel"));
-//    m_responseLabel->setWordWrap(true);
-//    resp->addWidget(m_responseLabel);
-
-    QHBoxLayout *respRow = new QHBoxLayout();
-    m_btnExport = new QPushButton(QStringLiteral("读出响应矩阵文件"), respBox);
-    m_btnExport->setObjectName(QStringLiteral("exportResponseBtn"));
-    m_btnRestore = new QPushButton(QStringLiteral("恢复默认响应矩阵"), respBox);
-    m_btnRestore->setObjectName(QStringLiteral("restoreResponseBtn"));
-    respRow->addWidget(m_btnExport);
-    respRow->addWidget(m_btnRestore);
-//    respRow->addStretch(1);
-    resp->addLayout(respRow);
-    leftLayout->addWidget(respBox);
+    QHBoxLayout *mapBtnRow = new QHBoxLayout();
+    QPushButton *readMapFile = new QPushButton(QStringLiteral("从 SPE 读取"), mapBox);
+    readMapFile->setObjectName(QStringLiteral("readMappingFileBtn"));
+    QPushButton *readMapDir = new QPushButton(QStringLiteral("从目录读取"), mapBox);
+    readMapDir->setObjectName(QStringLiteral("readMappingDirBtn"));
+    mapBtnRow->addWidget(readMapFile);
+    mapBtnRow->addWidget(readMapDir);
+    map->addLayout(mapBtnRow);
+    leftLayout->addWidget(mapBox);
 
     // 刻度谱导入与执行
     QGroupBox *calBox = new QGroupBox(QStringLiteral("能量刻度"), this);
@@ -205,18 +258,46 @@ void CalibrationDialog::buildUi()
     nameRow->addWidget(m_nuclideEdit, 1);
     cal->addLayout(nameRow);
 
+    QHBoxLayout *peakRow = new QHBoxLayout();
+    peakRow->addWidget(new QLabel(QStringLiteral("峰能量 keV"), calBox));
+    m_peakEnergy = new QDoubleSpinBox(calBox);
+    m_peakEnergy->setRange(1.0, 3000.0);
+    m_peakEnergy->setDecimals(2);
+    m_peakEnergy->setValue(59.54);
+    peakRow->addWidget(m_peakEnergy, 1);
+    cal->addLayout(peakRow);
+
+    QHBoxLayout *rangeRow = new QHBoxLayout();
+    rangeRow->addWidget(new QLabel(QStringLiteral("峰道址区间"), calBox));
+    m_peakLo = new QSpinBox(calBox);
+    m_peakLo->setRange(0, 8191);
+    m_peakLo->setValue(300);
+    rangeRow->addWidget(m_peakLo, 1);
+    rangeRow->addWidget(new QLabel(QStringLiteral("至"), calBox));
+    m_peakHi = new QSpinBox(calBox);
+    m_peakHi->setRange(0, 8191);
+    m_peakHi->setValue(500);
+    rangeRow->addWidget(m_peakHi, 1);
+    cal->addLayout(rangeRow);
+
     QHBoxLayout *calBtnRow = new QHBoxLayout();
     m_btnImportCal = new QPushButton(QStringLiteral("导入刻度数据"), calBox);
     m_btnImportCal->setObjectName(QStringLiteral("importCalBtn"));
-    m_btnRunCal = new QPushButton(QStringLiteral("执行刻度"), calBox);
+    m_btnRunCal = new QPushButton(QStringLiteral("更新响应矩阵"), calBox);
     m_btnRunCal->setObjectName(QStringLiteral("runCalBtn"));
     m_btnRunCal->setEnabled(false);
     calBtnRow->addWidget(m_btnImportCal);
     calBtnRow->addWidget(m_btnRunCal);
     cal->addLayout(calBtnRow);
 
+    QHBoxLayout *scaleBtnRow = new QHBoxLayout();
+    QPushButton *deriveScale = new QPushButton(QStringLiteral("按峰道址求能量标度"), calBox);
+    deriveScale->setObjectName(QStringLiteral("deriveScaleBtn"));
+    scaleBtnRow->addWidget(deriveScale);
+    cal->addLayout(scaleBtnRow);
+
     QLabel *hint = new QLabel(
-        QStringLiteral("填写核素名后导入对应能谱，同名替换"), calBox);
+        QStringLiteral("填写峰能量与道址区间后求标度，再更新响应矩阵；效率曲线不参与。"), calBox);
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: #555555;"));
     cal->addWidget(hint);
@@ -224,24 +305,30 @@ void CalibrationDialog::buildUi()
     m_calList = new QListWidget(calBox);
     m_calList->setObjectName(QStringLiteral("calList"));
     m_calList->setMinimumHeight(76);
+    m_calList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_calList->setContextMenuPolicy(Qt::ActionsContextMenu);
     QAction *removeAct = new QAction(QStringLiteral("删除所选刻度谱"), m_calList);
     m_calList->addAction(removeAct);
     connect(removeAct, &QAction::triggered, this, &CalibrationDialog::onRemoveCalEntry);
     cal->addWidget(m_calList, 1);
 
-    m_calSummary = new QLabel(QStringLiteral("尚未完成刻度"), calBox);
-    m_calSummary->setObjectName(QStringLiteral("calSummary"));
-    m_calSummary->setWordWrap(true);
-    m_calSummary->setStyleSheet(QStringLiteral("color: #555555;"));
-    cal->addWidget(m_calSummary);
+
+    QHBoxLayout *respRow = new QHBoxLayout();
+    m_btnExport = new QPushButton(QStringLiteral("读出响应矩阵文件"), calBox);
+    m_btnExport->setObjectName(QStringLiteral("exportResponseBtn"));
+    m_btnRestore = new QPushButton(QStringLiteral("恢复默认响应矩阵"), calBox);
+    m_btnRestore->setObjectName(QStringLiteral("restoreResponseBtn"));
+    respRow->addWidget(m_btnExport);
+    respRow->addWidget(m_btnRestore);
+    cal->addLayout(respRow);
     leftLayout->addWidget(calBox, 1);
 
-    // 刻度参数
+    // 刻度参数，标签与控件各占一列，长文字不再挤压输入框
     QGroupBox *cfgBox = new QGroupBox(QStringLiteral("刻度参数"), this);
     QGridLayout *cfg = new QGridLayout(cfgBox);
-    cfg->setContentsMargins(8, 6, 8, 6);
-    cfg->setSpacing(4);
+    cfg->setContentsMargins(10, 8, 10, 8);
+    cfg->setSpacing(8);
+    cfg->setColumnStretch(1, 1);
 
     cfg->addWidget(new QLabel(QStringLiteral("满量程能量 keV"), cfgBox), 0, 0);
     m_fullScale = new QDoubleSpinBox(cfgBox);
@@ -249,39 +336,49 @@ void CalibrationDialog::buildUi()
     m_fullScale->setDecimals(1);
     m_fullScale->setValue(m_engine->fullScaleKeV());
     cfg->addWidget(m_fullScale, 0, 1);
-    cfg->addWidget(new QLabel(QStringLiteral("零点偏移 keV"), cfgBox), 0, 2);
+    cfg->addWidget(new QLabel(QStringLiteral("零点偏移 keV"), cfgBox), 1, 0);
     m_offset = new QDoubleSpinBox(cfgBox);
     m_offset->setRange(-1000.0, 1000.0);
     m_offset->setDecimals(2);
     m_offset->setValue(m_engine->offsetKeV());
-    cfg->addWidget(m_offset, 0, 3);
+    cfg->addWidget(m_offset, 1, 1);
 
     m_axisHint = new QLabel(cfgBox);
     m_axisHint->setWordWrap(true);
     m_axisHint->setStyleSheet(QStringLiteral("color: #555555;"));
-    cfg->addWidget(m_axisHint, 1, 0, 1, 4);
+    cfg->addWidget(m_axisHint, 2, 0, 1, 2);
 
-    cfg->addWidget(new QLabel(QStringLiteral("刻度结果文件"), cfgBox), 2, 0);
+    cfg->addWidget(new QLabel(QStringLiteral("刻度结果文件"), cfgBox), 3, 0);
     m_calPathEdit = new QLineEdit(cfgBox);
-    cfg->addWidget(m_calPathEdit, 2, 1, 1, 2);
     QPushButton *browseCal = new QPushButton(QStringLiteral("浏览"), cfgBox);
-    cfg->addWidget(browseCal, 2, 3);
+    QWidget *calPathRow = new QWidget(cfgBox);
+    QHBoxLayout *calPathLayout = new QHBoxLayout(calPathRow);
+    calPathLayout->setContentsMargins(0, 0, 0, 0);
+    calPathLayout->setSpacing(4);
+    calPathLayout->addWidget(m_calPathEdit, 1);
+    calPathLayout->addWidget(browseCal);
+    cfg->addWidget(calPathRow, 3, 1);
 
-    cfg->addWidget(new QLabel(QStringLiteral("效率模型目录"), cfgBox), 3, 0);
+    cfg->addWidget(new QLabel(QStringLiteral("效率模型目录"), cfgBox), 4, 0);
     m_modelDirEdit = new QLineEdit(cfgBox);
-    cfg->addWidget(m_modelDirEdit, 3, 1, 1, 2);
     QPushButton *browseModel = new QPushButton(QStringLiteral("选择目录"), cfgBox);
-    cfg->addWidget(browseModel, 3, 3);
+    QWidget *modelDirRow = new QWidget(cfgBox);
+    QHBoxLayout *modelDirLayout = new QHBoxLayout(modelDirRow);
+    modelDirLayout->setContentsMargins(0, 0, 0, 0);
+    modelDirLayout->setSpacing(4);
+    modelDirLayout->addWidget(m_modelDirEdit, 1);
+    modelDirLayout->addWidget(browseModel);
+    cfg->addWidget(modelDirRow, 4, 1);
 
     m_effLabel = new QLabel(cfgBox);
     m_effLabel->setWordWrap(true);
     m_effLabel->setStyleSheet(QStringLiteral("color: #555555;"));
-    cfg->addWidget(m_effLabel, 4, 0, 1, 3);
+    cfg->addWidget(m_effLabel, 5, 0, 1, 2);
     QPushButton *loadCal = new QPushButton(QStringLiteral("加载已有刻度"), cfgBox);
-    cfg->addWidget(loadCal, 4, 3);
+    cfg->addWidget(loadCal, 6, 0, 1, 2);
     leftLayout->addWidget(cfgBox);
 
-    // 右侧图形区：导入谱与拟合结果叠加，以及刻度结果的响应曲线
+    // 右侧图形区：导入谱与拟合结果叠加，以及刻度点散点图
     QWidget *rightPanel = new QWidget(this);
     QVBoxLayout *rightLayout = new QVBoxLayout(rightPanel);
     rightLayout->setContentsMargins(0, 0, 0, 0);
@@ -333,22 +430,6 @@ void CalibrationDialog::buildUi()
     QVBoxLayout *resultLayout = new QVBoxLayout(resultPage);
     resultLayout->setContentsMargins(6, 6, 6, 6);
     resultLayout->setSpacing(4);
-    QHBoxLayout *curveRow = new QHBoxLayout();
-    curveRow->addWidget(new QLabel(QStringLiteral("显示内容"), resultPage));
-    m_curveCombo = new QComboBox(resultPage);
-    m_curveCombo->setObjectName(QStringLiteral("calCurveCombo"));
-    m_curveCombo->addItem(QStringLiteral("能量分辨率 FWHM"));
-    m_curveCombo->addItem(QStringLiteral("相对分辨率 FWHM/E"));
-    m_curveCombo->addItem(QStringLiteral("能量刻度线性"));
-    m_curveCombo->addItem(QStringLiteral("线性残差"));
-    m_curveCombo->addItem(QStringLiteral("峰宽参数 a"));
-    m_curveCombo->addItem(QStringLiteral("峰形参数 nu"));
-    m_curveCombo->addItem(QStringLiteral("峰形参数 m"));
-    m_curveCombo->addItem(QStringLiteral("峰位偏移 shift"));
-    m_curveCombo->addItem(QStringLiteral("探测效率"));
-    curveRow->addWidget(m_curveCombo, 1);
-    resultLayout->addLayout(curveRow);
-
     m_resultView = new QChartView(resultPage);
     m_resultView->setObjectName(QStringLiteral("calResultView"));
     m_resultView->setRenderHint(QPainter::Antialiasing);
@@ -358,13 +439,13 @@ void CalibrationDialog::buildUi()
     m_curveInfo = new QLabel(resultPage);
     m_curveInfo->setObjectName(QStringLiteral("calCurveInfo"));
     m_curveInfo->setWordWrap(true);
-    m_curveInfo->setFixedHeight(58);
+    m_curveInfo->setMinimumHeight(58);
     m_curveInfo->setStyleSheet(QStringLiteral("color: #444444;"));
     resultLayout->addWidget(m_curveInfo);
-    m_plotTabs->addTab(resultPage, QStringLiteral("刻度结果曲线"));
+    m_plotTabs->addTab(resultPage, QStringLiteral("道址与能量映射"));
 
     rightLayout->addWidget(m_plotTabs, 1);
-    body->addWidget(leftPanel);
+    body->addWidget(leftScroll);
     body->addWidget(rightPanel, 1);
     root->addLayout(body, 1);
 
@@ -389,6 +470,9 @@ void CalibrationDialog::buildUi()
 
     connect(m_fullScale, SIGNAL(valueChanged(double)), this, SLOT(onAxisChanged()));
     connect(m_offset, SIGNAL(valueChanged(double)), this, SLOT(onAxisChanged()));
+    connect(readMapFile, &QPushButton::clicked, this, &CalibrationDialog::onReadMappingFile);
+    connect(readMapDir, &QPushButton::clicked, this, &CalibrationDialog::onReadMappingDir);
+    connect(deriveScale, &QPushButton::clicked, this, &CalibrationDialog::onDeriveScaleFromPeaks);
     connect(browseCal, &QPushButton::clicked, this, &CalibrationDialog::onBrowseCalPath);
     connect(browseModel, &QPushButton::clicked, this, &CalibrationDialog::onBrowseModelDir);
     connect(loadCal, &QPushButton::clicked, this, &CalibrationDialog::onLoadCal);
@@ -403,8 +487,6 @@ void CalibrationDialog::buildUi()
             this, &CalibrationDialog::onViewOptionChanged);
     connect(m_normalize, &QCheckBox::toggled,
             this, &CalibrationDialog::onViewOptionChanged);
-    connect(m_curveCombo, SIGNAL(currentIndexChanged(int)),
-            this, SLOT(onCurveChanged()));
 }
 
 void CalibrationDialog::onAxisChanged()
@@ -418,6 +500,163 @@ void CalibrationDialog::onAxisChanged()
             .arg(n).arg(perCh, 0, 'f', 4));
     emit axisChanged();
     if (m_plotTimer) m_plotTimer->start();
+}
+
+/* 从 SPE 文件头读取道址与能量映射。三张刻度谱应使用同一组满量程与零点，
+   不一致时直接提示，避免把其中一张谱的映射套到其余谱上。 */
+bool CalibrationDialog::readMappingFromPaths(const QStringList &paths, QString *err)
+{
+    double offset = 0.0;
+    double fullScale = 0.0;
+    int used = 0;
+    for (const QString &path : paths) {
+        spectrum_io::Meta meta;
+        if (!spectrum_io::readAny(path, &meta, err)) return false;
+        if (meta.counts.size() < 2 || !(meta.binKeV > 0.0)) {
+            if (err) *err = QStringLiteral("%1 缺少有效的 BINKEV 或能谱数据")
+                                .arg(QFileInfo(path).fileName());
+            return false;
+        }
+        const double fs = meta.offsetKeV + meta.binKeV * double(meta.counts.size());
+        if (used == 0) {
+            offset = meta.offsetKeV;
+            fullScale = fs;
+        } else if (std::fabs(meta.offsetKeV - offset) > 0.01 ||
+                   std::fabs(fs - fullScale) > 0.01) {
+            if (err) *err = QStringLiteral("所选 SPE 的道数与能量映射不一致，请只选择同一套刻度的谱文件");
+            return false;
+        }
+        ++used;
+    }
+    if (used == 0) {
+        if (err) *err = QStringLiteral("未选择 SPE 文件");
+        return false;
+    }
+    if (!(fullScale > offset)) {
+        if (err) *err = QStringLiteral("SPE 文件头给出的满量程无效");
+        return false;
+    }
+    m_fullScale->setValue(fullScale);
+    m_offset->setValue(offset);
+    return true;
+}
+
+void CalibrationDialog::onReadMappingFile()
+{
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this, QStringLiteral("选择用于读取道址能量映射的 SPE 文件"),
+        QString(), QStringLiteral("SPE 能谱 (*.spe *.SPE);;所有文件 (*)"));
+    if (paths.isEmpty()) return;
+    QString err;
+    if (!readMappingFromPaths(paths, &err)) {
+        warn(err);
+        return;
+    }
+    refreshAllCharts();
+    note(QStringLiteral("已按 SPE 文件头更新道址能量映射，效率曲线与响应矩阵未改动"));
+}
+
+void CalibrationDialog::onReadMappingDir()
+{
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择刻度数据目录"), QString());
+    if (dir.isEmpty()) return;
+    QStringList paths;
+    const QStringList names = QDir(dir).entryList(
+        QStringList() << QStringLiteral("*.spe") << QStringLiteral("*.SPE"),
+        QDir::Files | QDir::Readable, QDir::Name);
+    for (const QString &name : names) paths << QDir(dir).filePath(name);
+    if (paths.isEmpty()) {
+        warn(QStringLiteral("所选目录内没有 SPE 文件"));
+        return;
+    }
+    QString err;
+    if (!readMappingFromPaths(paths, &err)) {
+        warn(err);
+        return;
+    }
+    refreshAllCharts();
+    note(QStringLiteral("已按目录内 %1 个 SPE 更新道址能量映射，效率曲线与响应矩阵未改动")
+             .arg(paths.size()));
+}
+
+/* 用户给出的峰道址区间只用于求能量标度。先在每段区间内求峰中心，再对
+   道址与标称能量做一次线性拟合。这样不依赖文件头里的 BINKEV，也不读取
+   源强，效率曲线与响应矩阵都保持原值。 */
+/* 刻度点为各刻度谱实测峰中心道址与导入时填写的标称能量。求标度和绘图
+   共用同一组点，避免两处口径不一致。 */
+QVector<QPointF> CalibrationDialog::calibrationPoints(QVector<int> *indices) const
+{
+    QVector<QPointF> points;
+    if (indices) indices->clear();
+    for (int i = 0; i < m_entries.size(); ++i) {
+        const CalibrationEntry &e = m_entries.at(i);
+        if (e.peakLo >= e.peakHi || !(e.peakEnergy > 0.0)) continue;
+        bool ok = false;
+        const double ch = estimatePeakChannel(e.raw, e.peakLo, e.peakHi, &ok);
+        if (!ok) continue;
+        points.append(QPointF(ch, e.peakEnergy));
+        if (indices) indices->append(i);
+    }
+    return points;
+}
+
+bool CalibrationDialog::deriveScaleFromPeaks(QString *err)
+{
+    QVector<int> indices;
+    const QVector<QPointF> points = calibrationPoints(&indices);
+    QVector<double> channels;
+    QVector<double> energies;
+    for (int i = 0; i < points.size(); ++i) {
+        channels.append(points.at(i).x());
+        energies.append(points.at(i).y());
+        if (i < indices.size()) m_entries[indices.at(i)].peakChannel = points.at(i).x();
+    }
+    if (channels.size() < 2) {
+        if (err) *err = QStringLiteral("至少需要两张谱的峰道址区间内存在有效峰");
+        return false;
+    }
+
+    const int m = channels.size();
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    for (int i = 0; i < m; ++i) {
+        sx += channels.at(i);
+        sy += energies.at(i);
+        sxx += channels.at(i) * channels.at(i);
+        sxy += channels.at(i) * energies.at(i);
+    }
+    const double denom = double(m) * sxx - sx * sx;
+    if (!(denom > 0.0)) {
+        if (err) *err = QStringLiteral("峰道址过于集中，无法求能量标度");
+        return false;
+    }
+    const double slope = (double(m) * sxy - sx * sy) / denom;
+    const double intercept = (sy - slope * sx) / double(m);
+    if (!(slope > 0.0)) {
+        if (err) *err = QStringLiteral("拟合得到的每道能量不为正，请检查峰道址区间");
+        return false;
+    }
+    const int nRaw = m_entries.first().raw.size();
+    const double fullScale = intercept + slope * double(nRaw);
+    if (!(fullScale > intercept)) {
+        if (err) *err = QStringLiteral("拟合得到的满量程无效");
+        return false;
+    }
+
+    m_fullScale->setValue(fullScale);
+    m_offset->setValue(intercept);
+    return true;
+}
+
+void CalibrationDialog::onDeriveScaleFromPeaks()
+{
+    QString err;
+    if (!deriveScaleFromPeaks(&err)) {
+        warn(err);
+        return;
+    }
+    refreshAllCharts();
+    note(QStringLiteral("已按峰道址区间更新能量标度，效率曲线与响应矩阵未改动"));
 }
 
 void CalibrationDialog::onBrowseCalPath()
@@ -492,6 +731,10 @@ void CalibrationDialog::addEntry(const QVector<double> &raw, const QString &sour
     e.libraryName = lib;
     e.source = source;
     e.raw = raw;
+    e.peakEnergy = m_peakEnergy->value();
+    e.peakLo = m_peakLo->value();
+    e.peakHi = m_peakHi->value();
+    e.peakChannel = 0.0;
     e.points = 0;
 
     bool replaced = false;
@@ -534,6 +777,9 @@ void CalibrationDialog::onRunCalibration()
         warn(QStringLiteral("至少需要两种不同核素的刻度谱"));
         return;
     }
+    /* 已填写峰道址区间时，先按实测峰中心修正能量标度，再做峰拟合。 */
+    QString scaleErr;
+    deriveScaleFromPeaks(&scaleErr);
 
     m_engine->resetCalibration();
     int points = 0;
@@ -563,7 +809,6 @@ void CalibrationDialog::onRunCalibration()
         return;
     }
     m_calDone = true;
-    m_calSummary->setText(summary);
     refreshCalUi();
     for (int i = 0; i < m_entries.size(); ++i) {
         if (!m_entries.at(i).fitRows.isEmpty()) {
@@ -592,7 +837,6 @@ void CalibrationDialog::onLoadCal()
     m_engine->setCalibrationPath(p);
     m_calDone = true;
     clearFitResults();
-    m_calSummary->setText(QStringLiteral("已加载刻度结果 %1").arg(p));
     refreshResponseUi();
     refreshAllCharts();
     note(QStringLiteral("已加载刻度结果，可直接解谱与识别"));
@@ -606,7 +850,6 @@ void CalibrationDialog::onRestoreDefault()
     if (!m_engine->restoreDefaultResponse(&err)) { warn(err); return; }
     m_calDone = false;
     clearFitResults();
-    m_calSummary->setText(QStringLiteral("已恢复内置默认响应矩阵"));
     refreshCalUi();
     refreshResponseUi();
     refreshAllCharts();
@@ -653,21 +896,18 @@ void CalibrationDialog::refreshCalUi()
     QStringList distinct;
     for (const CalibrationEntry &e : m_entries) {
         if (!distinct.contains(e.libraryName)) distinct << e.libraryName;
-        QString text = QStringLiteral("%1  %2 · %3 道 · 样点 %4")
-                           .arg(e.display).arg(e.libraryName)
-                           .arg(e.raw.size()).arg(e.points);
+        QString text = QStringLiteral("%1 · 峰 %2 keV · %3 至 %4 道")
+                           .arg(e.display)
+                           .arg(e.peakEnergy, 0, 'f', 2)
+                           .arg(e.peakLo).arg(e.peakHi);
         QListWidgetItem *item = new QListWidgetItem(text, m_calList);
-        item->setToolTip(QStringLiteral("%1，来自 %2")
-                             .arg(e.libraryName).arg(e.source));
+        item->setToolTip(QStringLiteral("%1，%2 道，样点 %3 条，来自 %4")
+                             .arg(e.libraryName).arg(e.raw.size())
+                             .arg(e.points).arg(e.source));
     }
     if (m_calList->currentRow() < 0 && m_calList->count() > 0)
         m_calList->setCurrentRow(0);
     m_btnRunCal->setEnabled(distinct.size() >= 2);
-    if (!m_calDone) {
-        m_calSummary->setText(distinct.size() >= 2
-            ? QStringLiteral("已导入 %1 种核素，可以执行刻度").arg(distinct.size())
-            : QStringLiteral("已导入 %1 种核素，至少需要两种").arg(distinct.size()));
-    }
 }
 
 void CalibrationDialog::refreshResponseUi()
@@ -983,65 +1223,12 @@ double CalibrationDialog::pointValue(int kind, const SpCalPoint &p,
     }
 }
 
-/* 每张结果曲线只放一个内容：蓝线为当前响应模型，红点为刻度实测样点，
-   线性与残差图另加一条灰色参考线。说明文字留在图外的标签里。 */
+/* 结果图只放一组内容：刻度点的道址与标称能量散点，以及由当前能量标度
+   给出的拟合直线。坐标范围按刻度点自适应，直线取当前标度，改标度或读取
+   SPE 文件头后散点不动、直线随之更新。 */
 void CalibrationDialog::rebuildResultChart()
 {
-    if (!m_resultView || !m_curveCombo) return;
-    const int kind = m_curveCombo->currentIndex();
-    const SpCalModel model = m_engine->calibrationModel();
-    const QVector<SpCalPoint> pts = m_engine->calibrationPoints();
-
-    double eLo = 1.0;
-    double eHi = qMin(m_fullScale->value(), 3000.0);
-    if (!pts.isEmpty()) {
-        double pLo = 1e9;
-        double pHi = 0.0;
-        for (const SpCalPoint &p : pts) {
-            pLo = qMin(pLo, p.nominal_keV);
-            pHi = qMax(pHi, p.nominal_keV);
-        }
-        eLo = qMax(1.0, pLo * 0.75);
-        eHi = qMin(3000.0, pHi * 1.2);
-    }
-    if (!(eHi > eLo)) eHi = eLo + 100.0;
-
-    QVector<QPointF> modelPts;
-    QVector<QPointF> samplePts;
-    const int samples = 240;
-    for (int i = 0; i <= samples; ++i) {
-        const double energy = eLo + (eHi - eLo) * double(i) / double(samples);
-        const double v = modelValue(kind, energy);
-        if (std::isfinite(v)) modelPts.append(QPointF(energy, v));
-    }
-    if (kind != kEfficiency) {
-        for (const SpCalPoint &p : pts) {
-            const double v = pointValue(kind, p, model);
-            if (std::isfinite(v)) samplePts.append(QPointF(p.nominal_keV, v));
-        }
-    }
-
-    double yLo = 0.0;
-    double yHi = 0.0;
-    bool first = true;
-    for (const QPointF &p : modelPts) {
-        if (first) { yLo = yHi = p.y(); first = false; }
-        else { yLo = qMin(yLo, p.y()); yHi = qMax(yHi, p.y()); }
-    }
-    for (const QPointF &p : samplePts) {
-        if (first) { yLo = yHi = p.y(); first = false; }
-        else { yLo = qMin(yLo, p.y()); yHi = qMax(yHi, p.y()); }
-    }
-    if (first) { yLo = 0.0; yHi = 1.0; }
-    double pad = (yHi - yLo) * 0.12;
-    if (pad <= 0.0) pad = qMax(0.1, qAbs(yHi) * 0.10);
-    yLo -= pad;
-    yHi += pad;
-    const bool nonNegative = kind == kFwhm || kind == kRelFwhm ||
-                             kind == kShapeA || kind == kShapeNu ||
-                             kind == kShapeM || kind == kEfficiency;
-    if (nonNegative && yLo < 0.0) yLo = 0.0;
-
+    if (!m_resultView) return;
     QChart *chart = m_resultView->chart();
     if (!chart) {
         chart = new QChart();
@@ -1049,6 +1236,32 @@ void CalibrationDialog::rebuildResultChart()
     }
     clearChart(chart);
     setChartFrame(chart);
+    chart->legend()->setVisible(true);
+    chart->legend()->setAlignment(Qt::AlignBottom);
+
+    const double offset = m_offset->value();
+    const double fullScale = m_fullScale->value();
+    int nRaw = 0;
+    for (const CalibrationEntry &e : m_entries) {
+        if (e.raw.size() >= 2) { nRaw = e.raw.size(); break; }
+    }
+    if (nRaw < 2) {
+        const QVector<double> cur = providerSpectrum();
+        nRaw = cur.size() >= 2 ? cur.size() : 8192;
+    }
+    const double slope = (fullScale - offset) / double(nRaw);
+
+    const QVector<QPointF> points = calibrationPoints();
+    double chMax = 0.0, eMax = 0.0;
+    for (const QPointF &p : points) {
+        chMax = qMax(chMax, p.x());
+        eMax = qMax(eMax, p.y());
+    }
+    if (chMax <= 0.0) chMax = double(nRaw) * 0.6;
+    if (eMax <= 0.0) eMax = fullScale * 0.6;
+    const double xHi = chMax * 1.10;
+    const double yLo = qMin(0.0, offset);
+    const double yHi = qMax(eMax * 1.10, offset + slope * xHi);
 
     QValueAxis *axisX = new QValueAxis();
     QFont titleFont = axisX->titleFont();
@@ -1057,88 +1270,69 @@ void CalibrationDialog::rebuildResultChart()
     QFont labelFont = axisX->labelsFont();
     labelFont.setPixelSize(12);
     axisX->setLabelsFont(labelFont);
-    axisX->setTitleText(QStringLiteral("能量 keV"));
-    axisX->setRange(eLo, eHi);
+    axisX->setTitleText(QStringLiteral("道址"));
+    axisX->setRange(0.0, xHi);
     axisX->setLabelFormat(QStringLiteral("%.0f"));
-    axisX->setTickCount(7);
+    axisX->setTickCount(9);
     chart->addAxis(axisX, Qt::AlignBottom);
 
     QValueAxis *axisY = new QValueAxis();
-    axisY->setTitleText(QString::fromUtf8(kYLabels[kind]));
+    axisY->setTitleText(QStringLiteral("能量 keV"));
     axisY->setRange(yLo, yHi);
-    axisY->setLabelFormat(QStringLiteral("%.4g"));
-    axisY->setTickCount(6);
+    axisY->setLabelFormat(QStringLiteral("%.0f"));
+    axisY->setTickCount(7);
     axisY->setTitleFont(titleFont);
     axisY->setLabelsFont(labelFont);
     chart->addAxis(axisY, Qt::AlignLeft);
 
-    if (kind == kLinear || kind == kResidual) {
-        QLineSeries *ref = new QLineSeries();
-        QPen refPen(QColor(0x9aa4ae));
-        refPen.setWidthF(1.2);
-        refPen.setStyle(Qt::DashLine);
-        ref->setPen(refPen);
-        const double loY = kind == kLinear ? eLo : 0.0;
-        const double hiY = kind == kLinear ? eHi : 0.0;
-        ref->append(eLo, loY);
-        ref->append(eHi, hiY);
-        chart->addSeries(ref);
-        ref->attachAxis(axisX);
-        ref->attachAxis(axisY);
-    }
+    QScatterSeries *scatter = new QScatterSeries();
+    scatter->setName(QStringLiteral("刻度点"));
+    scatter->setMarkerShape(QScatterSeries::MarkerShapeCircle);
+    scatter->setMarkerSize(11.0);
+    scatter->setColor(QColor(0x2f6fb5));
+    scatter->setBorderColor(QColor(0x1b4a7d));
+    for (const QPointF &p : points) scatter->append(p);
+    chart->addSeries(scatter);
+    scatter->attachAxis(axisX);
+    scatter->attachAxis(axisY);
 
-    QLineSeries *curve = new QLineSeries();
-    QPen curvePen(QColor(0x2f6fb5));
-    curvePen.setWidthF(2.0);
-    curve->setPen(curvePen);
-    for (const QPointF &p : modelPts) curve->append(p);
-    chart->addSeries(curve);
-    curve->attachAxis(axisX);
-    curve->attachAxis(axisY);
-
-    if (!samplePts.isEmpty()) {
-        QScatterSeries *scatter = new QScatterSeries();
-        scatter->setMarkerShape(QScatterSeries::MarkerShapeCircle);
-        scatter->setMarkerSize(8.0);
-        scatter->setColor(QColor(0xc0392b));
-        scatter->setBorderColor(QColor(0x8e2b21));
-        for (const QPointF &p : samplePts) scatter->append(p);
-        chart->addSeries(scatter);
-        scatter->attachAxis(axisX);
-        scatter->attachAxis(axisY);
-    }
+    QLineSeries *line = new QLineSeries();
+    line->setName(QStringLiteral("拟合直线"));
+    QPen pen(QColor(0xc0392b));
+    pen.setWidthF(2.0);
+    line->setPen(pen);
+    line->append(0.0, offset);
+    line->append(xHi, offset + slope * xHi);
+    chart->addSeries(line);
+    line->attachAxis(axisX);
+    line->attachAxis(axisY);
 }
 
 void CalibrationDialog::refreshCurveInfo()
 {
-    if (!m_curveInfo || !m_curveCombo) return;
-    const SpCalModel m = m_engine->calibrationModel();
-    const int kind = m_curveCombo->currentIndex();
-    if (!m.valid) {
-        m_curveInfo->setText(QStringLiteral("当前没有可用的响应矩阵"));
-        return;
+    if (!m_curveInfo) return;
+    const double offset = m_offset->value();
+    const double fullScale = m_fullScale->value();
+    int nRaw = 0;
+    for (const CalibrationEntry &e : m_entries) {
+        if (e.raw.size() >= 2) { nRaw = e.raw.size(); break; }
     }
-    const QString intercept = m.energy_coef[1] >= 0.0
-        ? QStringLiteral("+ %1").arg(m.energy_coef[1], 0, 'f', 4)
-        : QStringLiteral("- %1").arg(-m.energy_coef[1], 0, 'f', 4);
-    const bool noSamples = m.n_points == 0 || kind == kEfficiency;
-    const QString sampleNote = noSamples
-        ? QStringLiteral("蓝线为响应模型，本图不绘制样点")
-        : QStringLiteral("蓝线为响应模型，红点为刻度实测样点");
-    QString text = QStringLiteral(
-                       "能量刻度 E_fit = %1 × E_nom %2 keV，最大残差 %3 keV；"
-                       "样点 %4 条，效率拟合%5。当前显示 %6，%7。")
-                       .arg(m.energy_coef[0], 0, 'f', 7)
-                       .arg(intercept)
-                       .arg(m.max_abs_residual_keV, 0, 'f', 4)
-                       .arg(m.n_points)
-                       .arg(m.eff_valid ? QStringLiteral("有效")
-                                        : QStringLiteral("沿用外部效率曲线"))
-                       .arg(m_curveCombo->currentText())
-                       .arg(sampleNote);
-    if (m.n_points == 0)
-        text += QStringLiteral(" 当前为内置默认响应矩阵。");
-    if (kind == kEfficiency)
-        text += QStringLiteral(" 效率曲线由刻度结果或外部效率模型给出。");
+    if (nRaw < 2) {
+        const QVector<double> cur = providerSpectrum();
+        nRaw = cur.size() >= 2 ? cur.size() : 8192;
+    }
+    const double perCh = (fullScale - offset) / double(nRaw);
+    const QVector<QPointF> points = calibrationPoints();
+    QStringList parts;
+    for (const QPointF &p : points) {
+        parts << QStringLiteral("%1 道对应 %2 keV")
+                    .arg(p.x(), 0, 'f', 1).arg(p.y(), 0, 'f', 2);
+    }
+    QString text = QStringLiteral("拟合直线每道 %1 keV，零点 %2 keV；刻度点 %3 个。")
+                       .arg(perCh, 0, 'f', 6).arg(offset, 0, 'f', 3)
+                       .arg(points.size());
+    if (!parts.isEmpty())
+        text += parts.join(QStringLiteral("，")) + QStringLiteral("。");
+    text += QStringLiteral("效率曲线与响应矩阵保持原值。");
     m_curveInfo->setText(text);
 }

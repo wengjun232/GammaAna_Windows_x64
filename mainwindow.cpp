@@ -52,6 +52,32 @@
 
 namespace {
 
+// 实时采集按 1 秒周期请求一次能谱。上一帧未返回时不重复发命令，
+// 超过等待上限后强制放行，避免偶发丢帧使读谱停住。
+const int kSpectrumPollIntervalMs = 1000;
+const int kSpectrumReadTimeoutMs = 3000;
+// 设备信息页可见时按 1 秒周期读取温度与高压反馈
+const int kDeviceQueryIntervalMs = 1000;
+
+// 给图标显式提供禁用态灰色版本，采集按钮置灰时图标随之一同变化
+QIcon withGreyDisabledIcon(const QString &path)
+{
+    QIcon icon(path);
+    const QList<QSize> sizes = icon.availableSizes();
+    for (const QSize &size : sizes) {
+        QPixmap pm = icon.pixmap(size);
+        QPixmap grey(pm.size());
+        grey.fill(Qt::transparent);
+        QPainter painter(&grey);
+        painter.drawPixmap(0, 0, pm);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(grey.rect(), QColor(0x9a, 0xa0, 0xa8));
+        painter.end();
+        icon.addPixmap(grey, QIcon::Disabled);
+    }
+    return icon;
+}
+
 // 统一读取 SPE、CSV、TXT、JSON，SPE 段落结构以实测的 GammaSense 文件为准
 bool loadSpectrumText(const QString &path, QVector<double> &out)
 {
@@ -290,8 +316,10 @@ MainWindow::MainWindow(QWidget *parent)
     const QColor fitColor(0x7b, 0x53, 0xa8);
     const QColor viewColor(0x4a, 0x60, 0x78);
 
-    QIcon startIcon(":/icons/resources/tabler-player-play-filled.png");
-    QIcon stopIcon(":/icons/resources/tabler-player-stop-filled.png");
+    QIcon startIcon = withGreyDisabledIcon(
+        QStringLiteral(":/icons/resources/tabler-player-play-filled.png"));
+    QIcon stopIcon = withGreyDisabledIcon(
+        QStringLiteral(":/icons/resources/tabler-player-stop-filled.png"));
     QIcon clearIcon(":/icons/resources/tabler-eraser.png");
     QIcon refreshIcon(":/icons/resources/tabler-refresh.png");
     QIcon portOpenIcon(":/icons/resources/tabler-circle-open-arrow-up.png");
@@ -346,8 +374,10 @@ MainWindow::MainWindow(QWidget *parent)
 //    m_mainToolBar->addWidget(collectWidget);
 
 //    groupLabel(QStringLiteral("采集"));
-    QAction *startAct = createToolAction(QStringLiteral("开始采集"), startIcon);
-    QAction *stopAct = createToolAction(QStringLiteral("停止采集"), stopIcon);
+    m_startAction = createToolAction(QStringLiteral("开始采集"), startIcon);
+    m_stopAction = createToolAction(QStringLiteral("停止采集"), stopIcon);
+    QAction *startAct = m_startAction;
+    QAction *stopAct = m_stopAction;
     QAction *clearAct = createToolAction(QStringLiteral("清空"), clearIcon);
     QAction *stopCondAct = m_mainToolBar->addAction(
         QIcon(":/icons/resources/tabler-timeline.png"),
@@ -453,8 +483,10 @@ MainWindow::MainWindow(QWidget *parent)
 
     // 采集控制与自动停止条件单独成组，工具栏按钮与之共用同一组槽
     QMenu *acqMenu = menuBar()->addMenu(QStringLiteral("采集"));
-    QAction *acqStartAct = acqMenu->addAction(QStringLiteral("开始采集"));
-    QAction *acqStopAct = acqMenu->addAction(QStringLiteral("停止采集"));
+    m_acqStartAction = acqMenu->addAction(QStringLiteral("开始采集"));
+    m_acqStopAction = acqMenu->addAction(QStringLiteral("停止采集"));
+    QAction *acqStartAct = m_acqStartAction;
+    QAction *acqStopAct = m_acqStopAction;
     acqMenu->addSeparator();
     QAction *stopCondMenuAct = acqMenu->addAction(QStringLiteral("自动停止条件…"));
     m_liveFitAction = acqMenu->addAction(QStringLiteral("采集时实时刷新拟合"));
@@ -825,6 +857,7 @@ MainWindow::MainWindow(QWidget *parent)
     updateAcquisitionBar();
 
     syncAxisMode();
+    updateAcquisitionActions();
 }
 
 MainWindow::~MainWindow()
@@ -889,7 +922,8 @@ void MainWindow::onOpenClosePort()
 void MainWindow::onSerialDataReady()
 {
     QByteArray rawData = m_serialPort->readAll();
-    qDebug() << "Received serial data:" << rawData.toHex();
+    // 谱帧长达数万字节，只打印字节数，避免每秒把整帧转成十六进制文本
+    qDebug() << "Received serial bytes:" << rawData.size();
 
     // 解析协议帧
     QList<QPair<quint16, QByteArray>> frames = m_protocolHelper->parseFrames(rawData);
@@ -897,7 +931,8 @@ void MainWindow::onSerialDataReady()
     for (const auto &frame : frames) {
         quint16 cmdId = frame.first;
         QByteArray data = frame.second;
-        qDebug() << "Parsed frame - Command: 0x" << QString::number(cmdId, 16) << "Data:" << data.toHex();
+        qDebug() << "Parsed frame - Command: 0x" << QString::number(cmdId, 16)
+                 << "Data bytes:" << data.size();
 
         // 根据命令码分发处理
         switch (cmdId) {
@@ -996,19 +1031,26 @@ void MainWindow::sendClearSpectrum()
 
 void MainWindow::sendReadSpectrum()
 {
-    // 0x0180 读能谱: data = 起始地址(4字节) + 读取长度(4字节)
-    // 读取0~4096道 = 16384字节
+    if (!m_serialPort || !m_serialPort->isOpen()) return;
+    // 上一帧尚未返回时跳过本次请求，超过等待上限后强制放行
+    if (m_spectrumReadPending && m_spectrumReadElapsed.isValid() &&
+        m_spectrumReadElapsed.elapsed() < kSpectrumReadTimeoutMs) return;
+
+    // 0x0180 读能谱: data = 起始地址 2 字节 + 读取长度 2 字节
+    // 读取长度按当前道数计算，每道 4 字节
     QByteArray data;
-    // 起始地址 = 0 (大端)
+    // 起始地址 = 0 大端
     data.append(static_cast<char>(0x00));
     data.append(static_cast<char>(0x00));
-    // 读取长度 = 16384 = 0x4000 (大端)
+    // 读取长度按当前道数给出，大端
     int len = m_maxChannel * 4;
     data.append(static_cast<char>((len >> 8) & 0xFF));
     data.append(static_cast<char>(len & 0xFF));
     QByteArray frame = m_protocolHelper->buildCommand(0x0180, data);
     m_serialPort->write(frame);
-    qDebug() << "Sent: Read spectrum (0x0180)";
+    m_spectrumReadPending = true;
+    m_spectrumReadElapsed.start();
+    qDebug() << "Sent: Read spectrum (0x0180), length" << len;
 }
 
 void MainWindow::sendSetHighVoltage(int voltage)
@@ -1236,6 +1278,10 @@ void MainWindow::sendReadVoltageCoefficient()
 
 void MainWindow::handleSpectrumData(const QByteArray &data)
 {
+    // 完整谱帧已返回，解除本次请求的等待状态
+    m_spectrumReadPending = false;
+    m_spectrumReadElapsed.invalidate();
+
     // 新收到的一帧是原始谱，本底扣除基线随之失效
     resetBackgroundBaseline();
 
@@ -1337,7 +1383,8 @@ float MainWindow::handleReadVoltageCoefficient(const QByteArray &data)
 
 void MainWindow::handleCommandResponse(quint16 commandId, const QByteArray &data)
 {
-    qDebug() << "Command response 0x" << QString::number(commandId, 16) << "data:" << data.toHex();
+    qDebug() << "Command response 0x" << QString::number(commandId, 16)
+             << "data bytes:" << data.size();
     // 可根据需要扩展其他命令应答处理
 }
 
@@ -1357,8 +1404,22 @@ void MainWindow::onStartClicked()
     m_analysisPage->refreshAcquisition();
     syncYAxisPresentation();
     sendStartAcquisition();
-    // 开始采集后定时读取能谱
-    timerReadSpectrum->start(5000);
+    // 开始采集后按 1 秒周期读取能谱，收到完整谱帧即刷新谱图与分析结果
+    m_spectrumReadPending = false;
+    m_spectrumReadElapsed.invalidate();
+    timerReadSpectrum->start(kSpectrumPollIntervalMs);
+    updateAcquisitionActions();
+}
+
+/* 开始与停止采集互锁。采集中的开始按钮置灰不可点，停止按钮为红色可点；
+   停止后开始按钮恢复绿色，停止按钮置灰。菜单项与工具栏按钮同步。 */
+void MainWindow::updateAcquisitionActions()
+{
+    const bool collecting = m_isCollecting;
+    if (m_startAction) m_startAction->setEnabled(!collecting);
+    if (m_stopAction) m_stopAction->setEnabled(collecting);
+    if (m_acqStartAction) m_acqStartAction->setEnabled(!collecting);
+    if (m_acqStopAction) m_acqStopAction->setEnabled(collecting);
 }
 
 void MainWindow::onStopClicked()
@@ -1370,6 +1431,9 @@ void MainWindow::onStopClicked()
     syncYAxisPresentation();
     sendStopAcquisition();
     timerReadSpectrum->stop();
+    m_spectrumReadPending = false;
+    m_spectrumReadElapsed.invalidate();
+    updateAcquisitionActions();
 }
 
 double MainWindow::elapsedRealSeconds() const
@@ -2360,7 +2424,7 @@ void MainWindow::onShowDeviceInfo()
     m_deviceDialog->show();
     m_deviceDialog->raise();
     m_deviceDialog->activateWindow();
-    timerQuery->start(3000);
+    timerQuery->start(kDeviceQueryIntervalMs);
     sendReadDeviceInfo();
 }
 
@@ -2763,8 +2827,8 @@ void MainWindow::onDeviceInfoHvChanged(int value)
 void MainWindow::onDeviceInfoHvEnabledChanged(bool enabled)
 {
     sendEnableHighVoltage(enabled);
-    QThread::sleep(1);
-    sendReadDeviceInfo();
+    // 等待高压稳定后读取反馈，改用异步定时，避免阻塞界面线程
+    QTimer::singleShot(1000, this, [this]() { sendReadDeviceInfo(); });
 }
 
 void MainWindow::onMdsShapingTimeChanged(double riseTime, double flatTime, char fastThresh, char slowThresh)

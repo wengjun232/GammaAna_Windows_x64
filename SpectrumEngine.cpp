@@ -16,7 +16,10 @@
 namespace {
 
 const char *const kMagic = "SPECPIPE_CAL";
-const quint32 kCalFormatVersion = 1;
+/* 版本 2 在矩阵之后记录上位机能量标度，即满量程与零点。版本 1 只含响应
+   矩阵，读取时标度回退到默认 3000 keV 与 0 keV。 */
+const quint32 kCalFormatVersion = 2;
+const quint32 kCalFormatVersionLegacy = 1;
 const char *const kDefaultEfficiency =
     "100 -0.036891808331447055 -0.40583162476700418 "
     "-0.7763201035855356 -3.9138583318214883\n";
@@ -45,7 +48,8 @@ const char *const kNuclideNames[] = {
 
 /* 刻度结果写盘。依次记录版本、能量轴、能量系数、峰形系数、效率系数、
    统计量与 CSR 矩阵的六个数组，与示例程序使用的格式一致。 */
-bool saveCalibrationFile(const sp_calibration_t *cal, const QString &path)
+bool saveCalibrationFile(const sp_calibration_t *cal, const QString &path,
+                         double fullScaleKeV, double offsetKeV)
 {
     if (!cal || !cal->response) return false;
     const sp_matrix_t *m = cal->response;
@@ -74,10 +78,12 @@ bool saveCalibrationFile(const sp_calibration_t *cal, const QString &path)
     const qint64 nbytes = qint64(m->nnz) * qint64(sizeof(float));
     ds.writeRawData(reinterpret_cast<const char *>(m->val), nbytes);
     ds.writeRawData(reinterpret_cast<const char *>(m->val_t), nbytes);
+    ds << fullScaleKeV << offsetKeV;
     return ds.status() == QDataStream::Ok;
 }
 
-bool loadCalibrationFile(const QString &path, sp_context_t *ctx)
+bool loadCalibrationFile(const QString &path, sp_context_t *ctx,
+                         double *fullScaleKeV, double *offsetKeV)
 {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return false;
@@ -90,7 +96,8 @@ bool loadCalibrationFile(const QString &path, sp_context_t *ctx)
     if (ds.readRawData(magic, 12) != 12) return false;
     if (std::memcmp(magic, kMagic, 12) != 0) return false;
     ds >> version;
-    if (version != kCalFormatVersion || ds.status() != QDataStream::Ok) return false;
+    if ((version != kCalFormatVersion && version != kCalFormatVersionLegacy) ||
+        ds.status() != QDataStream::Ok) return false;
 
     sp_calibration_t *cal = static_cast<sp_calibration_t *>(
         std::calloc(1, sizeof(sp_calibration_t)));
@@ -149,14 +156,42 @@ bool loadCalibrationFile(const QString &path, sp_context_t *ctx)
             const qint64 nbytes = qint64(nnz) * qint64(sizeof(float));
             if (ds.readRawData(reinterpret_cast<char *>(m->val), nbytes) == nbytes &&
                 ds.readRawData(reinterpret_cast<char *>(m->val_t), nbytes) == nbytes &&
-                ds.status() == QDataStream::Ok &&
-                sp_context_set_calibration(ctx, cal) == SP_OK) {
-                ok = true;
+                ds.status() == QDataStream::Ok) {
+                double fs = 3000.0;
+                double off = 0.0;
+                if (version >= kCalFormatVersion) {
+                    ds >> fs >> off;
+                    ok = ds.status() == QDataStream::Ok && fs > off && fs > 0.0;
+                } else {
+                    ok = true;
+                }
+                if (ok && sp_context_set_calibration(ctx, cal) == SP_OK) {
+                    if (fullScaleKeV) *fullScaleKeV = fs;
+                    if (offsetKeV) *offsetKeV = off;
+                } else {
+                    ok = false;
+                }
             }
         }
     }
     sp_calibration_free(cal);
     return ok;
+}
+
+/* 开机加载只认带能量标度的版本 2 文件。绿色包内附带的旧版本默认响应矩阵
+   仍可被手动加载，但不参与开机恢复，避免覆盖内置默认响应。 */
+bool calibrationFileHasAxis(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    char magic[12];
+    quint32 version = 0;
+    QDataStream ds(&f);
+    ds.setVersion(QDataStream::Qt_5_0);
+    if (ds.readRawData(magic, 12) != 12) return false;
+    if (std::memcmp(magic, kMagic, 12) != 0) return false;
+    ds >> version;
+    return ds.status() == QDataStream::Ok && version >= kCalFormatVersion;
 }
 
 QString statusText(const sp_response_t &rsp)
@@ -181,6 +216,15 @@ SpectrumEngine::SpectrumEngine()
     QString msg;
     setModelDir(QString(), &msg);
     ensureDefaultResponse(&msg);
+
+    /* 开机沿用最近一次实测刻度：默认路径存在带标度的结果文件时加载，
+       同时恢复响应矩阵与能量标度。没有该文件时保持内置默认响应与默认标度。 */
+    const QString defaultCal =
+        QDir(QCoreApplication::applicationDirPath()).filePath("specpipe_calibration.bin");
+    if (calibrationFileHasAxis(defaultCal)) {
+        QString err;
+        if (loadCalibration(defaultCal, &err)) m_calPath = defaultCal;
+    }
 }
 
 SpectrumEngine::~SpectrumEngine()
@@ -646,7 +690,7 @@ bool SpectrumEngine::finalizeCalibration(const QString &path,
         return false;
     }
     const QString target = path.isEmpty() ? m_calPath : path;
-    const bool saved = saveCalibrationFile(cal, target);
+    const bool saved = saveCalibrationFile(cal, target, m_fullScale, m_offset);
     if (summary) {
         *summary = QStringLiteral(
             "能量刻度斜率 %1，截距 %2 keV，最大残差 %3 keV，响应矩阵 %4 × %5，"
@@ -673,10 +717,13 @@ bool SpectrumEngine::finalizeCalibration(const QString &path,
 
 bool SpectrumEngine::loadCalibration(const QString &path, QString *err)
 {
-    if (!loadCalibrationFile(path, m_ctx)) {
+    double fullScale = 0.0;
+    double offset = 0.0;
+    if (!loadCalibrationFile(path, m_ctx, &fullScale, &offset)) {
         if (err) *err = QStringLiteral("刻度结果加载失败，文件格式或能量轴不匹配");
         return false;
     }
+    setEnergyAxis(fullScale, offset);
     m_calPath = path;
     m_modelSource = QStringLiteral("刻度文件 %1").arg(QFileInfo(path).fileName());
     m_calPoints.clear();   // 外部刻度结果不含实测样点
@@ -740,7 +787,7 @@ bool SpectrumEngine::exportResponseMatrix(const QString &path,
     const QString lower = path.toLower();
 
     if (lower.endsWith(QStringLiteral(".bin"))) {
-        if (!saveCalibrationFile(cal, path)) {
+        if (!saveCalibrationFile(cal, path, m_fullScale, m_offset)) {
             if (err) *err = QStringLiteral("响应矩阵二进制文件写入失败");
             return false;
         }
