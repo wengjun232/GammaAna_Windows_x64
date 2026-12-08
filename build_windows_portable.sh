@@ -116,7 +116,7 @@ copy_if_changed() {
     if [ -f "$2" ] && cmp -s "$1" "$2"; then return 0; fi
     cp -p "$1" "$2"
 }
-for d in Qt5Core Qt5Gui Qt5Widgets Qt5Charts Qt5SerialPort \
+for d in Qt5Core Qt5Gui Qt5Widgets Qt5Charts Qt5SerialPort Qt5PrintSupport \
          libEGL libGLESv2 d3dcompiler_47 opengl32sw \
          libgcc_s_seh-1 libstdc++-6 libwinpthread-1; do
     copy_if_changed "$QT/bin/$d.dll" "$OUT/$d.dll"

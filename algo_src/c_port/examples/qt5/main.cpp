@@ -670,7 +670,7 @@ public:
                                      << QStringLiteral("活度")
                                      << QStringLiteral("强度 count")
                                      << QStringLiteral("相对强度")
-                                     << QStringLiteral("z")
+                                     << QStringLiteral("显著性")
                                      << QStringLiteral("置信度"));
         m_resultTable->setRowCount(nl->n);
         for (int i = 0; i < nl->n; ++i) {

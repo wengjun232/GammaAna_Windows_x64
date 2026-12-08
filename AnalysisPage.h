@@ -22,6 +22,7 @@ class QPlainTextEdit;
 class QPushButton;
 class QTableWidget;
 class SpectrumEngine;
+struct SpIdentifyResult;
 
 struct SpectrumAcqInfo {
     QDateTime startTime;
@@ -47,6 +48,17 @@ public:
     double acquisitionSeconds() const;
 
     void printLine(const QString &line);
+    /* 当前识别结果中的核素名，按结果表顺序去重，供导出图标注使用 */
+    QStringList identifiedNuclides() const;
+    /* 右侧结果表的表头与各行，供导出结果的表格输出使用 */
+    QStringList resultHeaders() const;
+    QVector<QStringList> resultRows() const;
+    /* 最近一次核素识别的表头与各行，导出固定读取这份，不随解谱表切换 */
+    QStringList identifiedTableHeaders() const;
+    QVector<QStringList> identifiedTableRows() const;
+    /* 供批量处理调用：对指定谱识别并把结果填入表格，命中峰能量写入 peakKeV */
+    bool identifySpectrum(const QVector<double> &raw, double seconds,
+                          QVector<double> *peakKeV, QString *err);
     /* 当前谱或谱配置改变后，旧的解谱结果不再适用 */
     void clearAnalysisResults();
 
@@ -99,6 +111,8 @@ private:
     bool m_idResults = false;
     QVector<QString> m_idNuclides;     // 与结果表行序一致的线表核素名
     QVector<QVector<double> > m_idMatchedKeV;  // 每行的识别命中峰能量
+    QStringList m_idTableHeaders;      // 导出专用的识别表表头与行
+    QVector<QStringList> m_idTableRows;
 };
 
 #endif // ANALYSISPAGE_H

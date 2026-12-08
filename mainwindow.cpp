@@ -15,6 +15,8 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
+#include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFont>
 #include <QFrame>
@@ -33,6 +35,11 @@
 #include <QIcon>
 #include <QPainter>
 #include <QPixmap>
+#include <QPrinter>
+#include <QPdfWriter>
+#include <QPageSize>
+#include <QPageLayout>
+#include <QMarginsF>
 #include <QPair>
 #include <QPolygonF>
 #include <QRect>
@@ -47,6 +54,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <algorithm>
+#include <cmath>
 #include <math.h>
 #include "spectrum_io.h"
 
@@ -465,13 +473,21 @@ MainWindow::MainWindow(QWidget *parent)
     // 菜单栏：设备信息与多道设置改为菜单打开的独立窗口
     QMenu *fileMenu = menuBar()->addMenu(QStringLiteral("文件"));
     QAction *openAct = fileMenu->addAction(QStringLiteral("打开能谱文件"));
+    QAction *folderAct = fileMenu->addAction(QStringLiteral("选择能谱文件夹"));
+    folderAct->setIcon(QIcon(QStringLiteral(":/icons/resources/tabler-folder-open.png")));
     QAction *saveAct = fileMenu->addAction(QStringLiteral("保存能谱"));
+    QMenu *exportMenu = fileMenu->addMenu(QStringLiteral("导出分析结果"));
+    QAction *exportPngAct = exportMenu->addAction(QStringLiteral("导出为 PNG"));
+    QAction *exportPdfAct = exportMenu->addAction(QStringLiteral("导出为 PDF"));
     QAction *restoreAct = fileMenu->addAction(QStringLiteral("恢复原始谱"));
     QAction *exportRespAct = fileMenu->addAction(QStringLiteral("读出响应矩阵"));
     fileMenu->addSeparator();
     QAction *quitAct = fileMenu->addAction(QStringLiteral("退出"));
     connect(openAct, &QAction::triggered, this, &MainWindow::onReadSpeClicked);
+    connect(folderAct, &QAction::triggered, this, &MainWindow::onChooseFolderClicked);
     connect(saveAct, &QAction::triggered, this, &MainWindow::onSaveClicked);
+    connect(exportPngAct, &QAction::triggered, this, &MainWindow::onExportAnalysisPng);
+    connect(exportPdfAct, &QAction::triggered, this, &MainWindow::onExportAnalysisPdf);
     connect(restoreAct, &QAction::triggered, this, &MainWindow::onRestoreSpectrum);
     connect(exportRespAct, &QAction::triggered, this, &MainWindow::onExportResponse);
     connect(quitAct, &QAction::triggered, this, &QWidget::close);
@@ -721,17 +737,76 @@ MainWindow::MainWindow(QWidget *parent)
     relayoutPanes();
     interfaceLayout->addWidget(m_paneHost, 1);
 
-    // 右侧四分之一宽为可滚动的分析栏，分析页只读当前能谱数组
-    m_analysisScroll = new QScrollArea(m_mainSplitter);
+    // 右栏默认只显示分析页；选择能谱文件夹后，下半部分才出现文件列表
+    QWidget *rightPanel = new QWidget(m_mainSplitter);
+    QVBoxLayout *rightLayout = new QVBoxLayout(rightPanel);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(0);
+    QSplitter *rightSplitter = new QSplitter(Qt::Vertical, rightPanel);
+    rightLayout->addWidget(rightSplitter);
+
+    m_folderPanel = new QWidget(rightSplitter);
+    m_folderPanel->setMinimumHeight(110);
+    QHBoxLayout *folderHead = new QHBoxLayout();
+    folderHead->setContentsMargins(6, 4, 6, 2);
+    QLabel *folderCaption = new QLabel(QStringLiteral("能谱文件夹"), m_folderPanel);
+    folderCaption->setStyleSheet(QStringLiteral(
+        "QLabel { color: #46505c; font-weight: bold; }"));
+    folderHead->addWidget(folderCaption, 1);
+    QPushButton *chooseFolderBtn = new QPushButton(QStringLiteral("选择..."), m_folderPanel);
+    chooseFolderBtn->setToolTip(QStringLiteral("选择文件夹，列出其中全部能谱文件"));
+    folderHead->addWidget(chooseFolderBtn);
+    m_batchBtn = new QPushButton(QStringLiteral("批量报告"), m_folderPanel);
+    m_batchBtn->setToolTip(QStringLiteral("对列表中全部能谱文件逐个识别、拟合特征峰并导出 PDF 报告"));
+    folderHead->addWidget(m_batchBtn);
+    QPushButton *closeFolderBtn = new QPushButton(QStringLiteral("×"), m_folderPanel);
+    closeFolderBtn->setToolTip(QStringLiteral("关闭能谱文件夹栏目"));
+    closeFolderBtn->setFixedWidth(26);
+    folderHead->addWidget(closeFolderBtn);
+    m_folderPathLabel = new QLabel(QStringLiteral("未选择文件夹"), m_folderPanel);
+    m_folderPathLabel->setMinimumWidth(0);
+    m_folderPathLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_folderPathLabel->setStyleSheet(QStringLiteral(
+        "QLabel { color: #7a838e; padding: 0px 6px 2px 6px; }"));
+    m_fileList = new QListWidget(m_folderPanel);
+    m_fileList->setAlternatingRowColors(true);
+    m_fileList->setUniformItemSizes(true);
+    m_fileList->setStyleSheet(QStringLiteral(
+        "QListWidget { border: 1px solid #e0e4e9; border-radius: 3px; }"
+        "QListWidget::item { padding: 2px 4px; }"
+        "QListWidget::item:selected { background: #dce8f5; color: #1f4e79; }"));
+    QVBoxLayout *folderLayout = new QVBoxLayout(m_folderPanel);
+    folderLayout->setContentsMargins(0, 0, 0, 0);
+    folderLayout->setSpacing(2);
+    folderLayout->addLayout(folderHead);
+    folderLayout->addWidget(m_folderPathLabel);
+    folderLayout->addWidget(m_fileList, 1);
+    connect(chooseFolderBtn, &QPushButton::clicked,
+            this, &MainWindow::onChooseFolderClicked);
+    connect(closeFolderBtn, &QPushButton::clicked,
+            this, &MainWindow::onCloseFolderClicked);
+    connect(m_batchBtn, &QPushButton::clicked,
+            this, &MainWindow::onBatchReportClicked);
+    connect(m_fileList, &QListWidget::itemClicked,
+            this, &MainWindow::onFolderFileClicked);
+
+    m_analysisScroll = new QScrollArea(rightSplitter);
     m_analysisScroll->setWidgetResizable(true);
     m_analysisScroll->setFrameShape(QFrame::NoFrame);
     m_analysisScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_analysisScroll->setMinimumWidth(240);
+    m_analysisScroll->setMinimumHeight(200);
     // 四分之一宽是上限。大屏最大化时不再按屏幕宽度同比放大分析栏
     m_analysisScroll->setMaximumWidth(480);
     m_analysisPage = new AnalysisPage(m_engine, this);
     m_analysisScroll->setWidget(m_analysisPage);
-    m_mainSplitter->addWidget(m_analysisScroll);
+    m_rightSplitter = rightSplitter;
+    rightSplitter->addWidget(m_analysisScroll);
+    rightSplitter->addWidget(m_folderPanel);
+    rightSplitter->setStretchFactor(0, 1);
+    rightSplitter->setStretchFactor(1, 0);
+    m_folderPanel->hide();
+    m_mainSplitter->addWidget(rightPanel);
     m_mainSplitter->setStretchFactor(0, 3);
     m_mainSplitter->setStretchFactor(1, 1);
     m_mainSplitter->setSizes(QList<int>() << width() * 3 / 4 << width() / 4);
@@ -1689,6 +1764,303 @@ void MainWindow::onSaveClicked()
                 .arg(QFileInfo(fileName).fileName()).arg(cur().data.size()), 5000);
 }
 
+QString MainWindow::exportBaseName() const
+{
+    QString base = QFileInfo(cur().source).completeBaseName();
+    if (base.isEmpty()) base = QStringLiteral("当前谱");
+    base.remove(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]")));
+    if (base.length() > 60) base = base.left(60);
+    return QStringLiteral("GammaSense_") + base + QStringLiteral("_") +
+           QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+}
+
+/* 导出图只保留当前活动谱图，谱图下方依次列出拟合结果和右侧分析栏结果表。 */
+QSize MainWindow::exportCanvasSize() const
+{
+    const int margin = 24;
+    const int headerH = 96;
+    const int gap = 16;
+    int chartW = cur().view && cur().view->viewport()
+                     ? cur().view->viewport()->width() : 900;
+    int chartH = cur().view && cur().view->viewport()
+                     ? cur().view->viewport()->height() : 600;
+    if (chartW < 400) chartW = 900;
+    if (chartH < 300) chartH = 600;
+
+    int detailH = 0;
+    const QVector<QStringList> fitRows = fitExportRows();
+    if (!fitRows.isEmpty()) detailH += 26 + (fitRows.size() + 1) * 22 + 10;
+    const QStringList headers = m_analysisPage
+                                    ? m_analysisPage->identifiedTableHeaders() : QStringList();
+    const QVector<QStringList> rows = m_analysisPage
+                                         ? m_analysisPage->identifiedTableRows()
+                                         : QVector<QStringList>();
+    if (!headers.isEmpty() && !rows.isEmpty())
+        detailH += 26 + (rows.size() + 1) * 22 + 8;
+    return QSize(chartW + 2 * margin, headerH + chartH + gap + detailH + margin);
+}
+
+void MainWindow::paintExportHeader(QPainter *p, int width) const
+{
+    const int margin = 24;
+    p->setRenderHint(QPainter::TextAntialiasing, true);
+    QFont font = p->font();
+    font.setPointSizeF(15);
+    font.setBold(true);
+    p->setFont(font);
+    p->setPen(QColor(0x1f, 0x4e, 0x79));
+    p->drawText(QRect(margin, 12, width - 2 * margin, 30),
+                Qt::AlignLeft | Qt::AlignVCenter,
+                QStringLiteral("GammaSense 能谱分析结果"));
+    font.setBold(false);
+    font.setPointSizeF(10);
+    p->setFont(font);
+    p->setPen(QColor(0x46, 0x50, 0x5c));
+    const QString info = QStringLiteral("能谱：%1    采集时长：%2 s    导出时间：%3")
+        .arg(cur().source).arg(cur().seconds, 0, 'f', 2)
+        .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+    p->drawText(QRect(margin, 44, width - 2 * margin, 22),
+                Qt::AlignLeft | Qt::AlignVCenter, info);
+    p->setPen(QColor(0xd0, 0xd6, 0xdd));
+    p->drawLine(margin, 76, width - margin, 76);
+}
+
+QStringList MainWindow::fitExportHeaders() const
+{
+    return QStringList() << QStringLiteral("峰位 道") << QStringLiteral("能量 keV")
+                         << QStringLiteral("FWHM 道") << QStringLiteral("分辨率 %");
+}
+
+QVector<QStringList> MainWindow::fitExportRows() const
+{
+    QVector<QStringList> rows;
+    for (const RoiFitRecord &r : cur().fitRecords) {
+        if (!r.ok) continue;
+        QStringList row;
+        row << QString::number(r.peak, 'f', 1);
+        row << QString::number(r.peakKeV, 'f', 2);
+        row << QString::number(r.fwhm, 'f', 2);
+        row << QString::number(r.resolution, 'f', 2);
+        rows << row;
+    }
+    return rows;
+}
+
+void MainWindow::paintExportFitResults(QPainter *p, int y, int width, int *heightOut) const
+{
+    paintExportTable(p, y, width, QStringLiteral("拟合结果"),
+                     fitExportHeaders(), fitExportRows(), heightOut);
+    if (heightOut && *heightOut > 0) *heightOut += 4;
+}
+
+/* 结果表中的数字超过一千改用科学计数法，其余按两位小数输出。 */
+static QString exportTableText(const QString &text)
+{
+    bool ok = false;
+    const double value = text.trimmed().toDouble(&ok);
+    if (!ok) return text;
+    if (std::abs(value) >= 1000.0) return QString::number(value, 'e', 2);
+    return QString::number(value, 'f', 2);
+}
+
+void MainWindow::paintExportTable(QPainter *p, int y, int width, const QString &title,
+                                  const QStringList &headers, const QVector<QStringList> &rows,
+                                  int *heightOut) const
+{
+    if (heightOut) *heightOut = 0;
+    if (headers.isEmpty() || rows.isEmpty()) return;
+
+    const int margin = 24;
+    const int cols = headers.size();
+    const int tableW = width - 2 * margin;
+    const int firstW = qMin(140, tableW / 4);
+    const int otherW = qMax(50, (tableW - firstW) / qMax(1, cols - 1));
+    const int rowH = 22;
+
+    QFont titleFont = p->font();
+    titleFont.setPointSizeF(11);
+    titleFont.setBold(true);
+    p->setFont(titleFont);
+    p->setPen(QColor(0x1f, 0x4e, 0x79));
+    p->drawText(QRect(margin, y, tableW, 22),
+                Qt::AlignLeft | Qt::AlignVCenter, title);
+
+    QFont font = p->font();
+    font.setPointSizeF(9.5);
+    font.setBold(false);
+    p->setFont(font);
+    const int top = y + 26;
+    const QPen border(QColor(0xc8, 0xd1, 0xda));
+    p->setPen(border);
+    p->setBrush(QColor(0xe8, 0xf0, 0xf8));
+    p->drawRect(QRect(margin, top, tableW, rowH));
+    p->setBrush(Qt::NoBrush);
+    p->setPen(QColor(0x2f, 0x35, 0x3d));
+    int x = margin;
+    for (int c = 0; c < cols; ++c) {
+        const int cw = c == 0 ? firstW : otherW;
+        p->drawText(QRect(x, top, cw, rowH), Qt::AlignCenter, headers.at(c));
+        x += cw;
+    }
+    p->setPen(border);
+    for (int r = 0; r < rows.size(); ++r) {
+        const int ry = top + (r + 1) * rowH;
+        p->drawRect(QRect(margin, ry, tableW, rowH));
+        p->setPen(QColor(0x2f, 0x35, 0x3d));
+        x = margin;
+        for (int c = 0; c < cols && c < rows.at(r).size(); ++c) {
+            const int cw = c == 0 ? firstW : otherW;
+            p->drawText(QRect(x, ry, cw, rowH), Qt::AlignCenter,
+                        exportTableText(rows.at(r).at(c)));
+            x += cw;
+        }
+        p->setPen(border);
+    }
+    if (heightOut) *heightOut = 26 + (rows.size() + 1) * rowH + 8;
+}
+
+void MainWindow::paintExportNuclideTable(QPainter *p, int y, int width, int *heightOut) const
+{
+    const QStringList headers = m_analysisPage
+                                    ? m_analysisPage->identifiedTableHeaders() : QStringList();
+    const QVector<QStringList> rows = m_analysisPage
+                                         ? m_analysisPage->identifiedTableRows()
+                                         : QVector<QStringList>();
+    paintExportTable(p, y, width, QStringLiteral("核素识别结果"), headers, rows, heightOut);
+}
+
+QImage MainWindow::composeAnalysisImage() const
+{
+    const QSize size = exportCanvasSize();
+    QImage image(size, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    QPainter p(&image);
+    paintExportHeader(&p, size.width());
+    QVector<bool> cardVisibility;
+    for (QLabel *card : cur().fitLabels) {
+        cardVisibility << (card && card->isVisible());
+        if (card) card->hide();
+    }
+    if (cur().view && cur().view->viewport()) {
+        const QPixmap chart = cur().view->viewport()->grab();
+        if (!chart.isNull()) p.drawPixmap(24, 96, chart);
+    }
+    for (int i = 0; i < cur().fitLabels.size() && i < cardVisibility.size(); ++i) {
+        if (cur().fitLabels.at(i) && cardVisibility.at(i))
+            cur().fitLabels.at(i)->show();
+    }
+    const int chartH = cur().view && cur().view->viewport()
+                           ? cur().view->viewport()->height() : 600;
+    int detailH = 0;
+    int y = 96 + chartH + 16;
+    paintExportFitResults(&p, y, size.width(), &detailH);
+    y += detailH;
+    paintExportNuclideTable(&p, y, size.width(), &detailH);
+    p.end();
+    return image;
+}
+
+bool MainWindow::writeAnalysisPng(const QString &path, QSize *size)
+{
+    const QImage image = composeAnalysisImage();
+    if (image.isNull()) return false;
+    if (size) *size = image.size();
+    return image.save(path, "PNG");
+}
+
+bool MainWindow::writeAnalysisPdf(const QString &path)
+{
+    if (!cur().chart || !cur().view || !cur().view->viewport()) return false;
+    const QSize size = exportCanvasSize();
+    QPdfWriter writer(path);
+    writer.setResolution(96);
+    writer.setTitle(QStringLiteral("GammaSense 能谱分析结果"));
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setPageOrientation(QPageLayout::Landscape);
+    writer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
+    QPainter p(&writer);
+    if (!p.isActive()) return false;
+
+    // 标准 A4 横向页面，内容按比例居中适配，绘图指令仍以矢量写入 PDF
+    const QRect page = p.viewport();
+    const double fit = qMin(double(page.width()) / double(qMax(1, size.width())),
+                            double(page.height()) / double(qMax(1, size.height())));
+    p.save();
+    p.translate(page.left() + (page.width() - size.width() * fit) / 2.0,
+                page.top() + (page.height() - size.height() * fit) / 2.0);
+    p.scale(fit, fit);
+
+    paintExportHeader(&p, size.width());
+
+    const int margin = 24;
+    const int headerH = 96;
+    const int gap = 16;
+    const int chartH = cur().view->viewport()->height();
+
+    QVector<bool> cardVisibility;
+    for (QLabel *card : cur().fitLabels) {
+        cardVisibility << (card && card->isVisible());
+        if (card) card->hide();
+    }
+    // 直接把谱图视口绘制到 PDF 画布，保证与屏幕显示一致，且避免场景坐标映射偏差
+    cur().view->viewport()->render(&p, QPoint(margin, headerH));
+    for (int i = 0; i < cur().fitLabels.size() && i < cardVisibility.size(); ++i) {
+        if (cur().fitLabels.at(i) && cardVisibility.at(i))
+            cur().fitLabels.at(i)->show();
+    }
+
+    int detailH = 0;
+    int y = headerH + chartH + gap;
+    paintExportFitResults(&p, y, size.width(), &detailH);
+    y += detailH;
+    paintExportNuclideTable(&p, y, size.width(), &detailH);
+    p.restore();
+    p.end();
+    return true;
+}
+
+void MainWindow::onExportAnalysisPng()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出分析结果为 PNG"),
+        exportBaseName() + QStringLiteral(".png"),
+        QStringLiteral("PNG 图片 (*.png)"));
+    if (path.isEmpty()) return;
+    QString fileName = path;
+    if (QFileInfo(fileName).suffix().isEmpty()) fileName += QStringLiteral(".png");
+
+    QSize size;
+    if (!writeAnalysisPng(fileName, &size)) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"),
+                             QStringLiteral("当前没有可导出的谱图，或 PNG 文件写入失败：%1")
+                                 .arg(fileName));
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("已导出 PNG：%1，%2 × %3 像素")
+            .arg(QFileInfo(fileName).fileName()).arg(size.width()).arg(size.height()), 6000);
+}
+
+void MainWindow::onExportAnalysisPdf()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出分析结果为 PDF"),
+        exportBaseName() + QStringLiteral(".pdf"),
+        QStringLiteral("PDF 文档 (*.pdf)"));
+    if (path.isEmpty()) return;
+    QString fileName = path;
+    if (QFileInfo(fileName).suffix().isEmpty()) fileName += QStringLiteral(".pdf");
+
+    if (!writeAnalysisPdf(fileName)) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"),
+                             QStringLiteral("当前没有可导出的谱图，或 PDF 文件写入失败：%1")
+                                 .arg(fileName));
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("已导出 PDF：%1").arg(QFileInfo(fileName).fileName()), 6000);
+}
+
 /* 每个窗格的标题栏右侧带关闭按钮，文件谱与设备采集谱共用同一入口。 */
 void MainWindow::setupPaneHeader(SpectrumPane *p)
 {
@@ -2058,6 +2430,358 @@ void MainWindow::onReadSpeClicked()
                 .arg(opened), 6000);
 }
 
+void MainWindow::revealFolderPanel()
+{
+    m_folderPanel->show();
+    m_rightSplitter->setSizes(QList<int>() << 600 << 220);
+}
+
+void MainWindow::onCloseFolderClicked()
+{
+    m_folderPanel->hide();
+    m_fileList->clear();
+    m_folderPath.clear();
+}
+
+/* 文件夹列表按扩展名筛出可读取的能谱文本，包含子目录，以相对路径区分同名文件。 */
+void MainWindow::onChooseFolderClicked()
+{
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择能谱文件夹"), m_folderPath);
+    if (dir.isEmpty()) return;
+    m_folderPath = dir;
+    revealFolderPanel();
+    m_folderPathLabel->setText(dir);
+    m_folderPathLabel->setToolTip(dir);
+    m_fileList->clear();
+
+    QDirIterator it(dir, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QString suffix = QFileInfo(path).suffix().toLower();
+        if (suffix != QStringLiteral("spe") && suffix != QStringLiteral("mca") &&
+            suffix != QStringLiteral("csv") && suffix != QStringLiteral("txt") &&
+            suffix != QStringLiteral("json"))
+            continue;
+        QListWidgetItem *item = new QListWidgetItem(
+            QDir(dir).relativeFilePath(path), m_fileList);
+        item->setData(Qt::UserRole, path);
+        item->setToolTip(path);
+    }
+    m_fileList->sortItems();
+    statusBar()->showMessage(
+        QStringLiteral("已列出 %1 个能谱文件").arg(m_fileList->count()), 4000);
+}
+
+/* 单击列表中的文件时，只替换当前文件窗格；设备采集谱若存在则保持独立显示。 */
+void MainWindow::onFolderFileClicked(QListWidgetItem *item)
+{
+    if (!item) return;
+    const QString path = item->data(Qt::UserRole).toString();
+    if (path.isEmpty()) return;
+
+    SpectrumPane *target = nullptr;
+    for (SpectrumPane *p : m_panes) {
+        if (!p->live) { target = p; break; }
+    }
+    if (!target) {
+        target = createSpectrumPane(m_paneHost);
+        m_panes.append(target);
+    }
+    const int savedPane = m_activePane;
+    const int idx = m_panes.indexOf(target);
+    if (idx >= 0) m_activePane = idx;
+
+    QVector<double> data;
+    const bool ok = readSpe(path, data) && data.size() >= 2;
+    m_activePane = savedPane;
+    if (!ok) {
+        QMessageBox::warning(this, QStringLiteral("读取能谱文件失败"),
+                             QStringLiteral("无法读取 %1").arg(path));
+        return;
+    }
+
+    for (int i = m_panes.size() - 1; i >= 0; --i) {
+        SpectrumPane *p = m_panes.at(i);
+        if (p == target || p->live) continue;
+        closePane(p, true);
+    }
+
+    const QDateTime start = target->startTime.isValid()
+                                ? target->startTime : QFileInfo(path).lastModified();
+    const QString source = target->source.isEmpty()
+                               ? QFileInfo(path).fileName() : target->source;
+    loadPane(target, data, start, target->seconds, source);
+    relayoutPanes();
+    setActivePane(target);
+    syncAxisMode();
+    refreshPaneVisuals(target);
+    statusBar()->showMessage(QStringLiteral("已打开 %1").arg(source), 4000);
+}
+
+/* 批量报告：按识别出的特征峰能量定位道址区间。半宽取峰宽的两倍并设下限，
+   相邻或重叠的区间合并，避免同一峰被重复拟合。 */
+/* 批量报告显示区由识别峰的道址与峰宽确定。左端取最低能峰中心减去五倍
+   峰宽，右端取最高能峰中心加上三倍峰宽，低能端的电子学噪声因落在显示区
+   之外而不进入报告图。无识别峰时保持全范围。 */
+void MainWindow::autoDisplayRange(const QVector<double> &data,
+                                  const QVector<double> &peakKeV,
+                                  int *first, int *last) const
+{
+    const int n = data.size();
+    if (first) *first = 0;
+    if (last) *last = n - 1;
+    if (n < 64 || peakKeV.isEmpty() || !m_engine) return;
+
+    const double perCh = m_engine->keVPerChannel(n);
+    if (perCh <= 0.0) return;
+
+    const double loKeV = peakKeV.first();
+    const double hiKeV = peakKeV.last();
+    const double loCenter = m_engine->channelForEnergy(loKeV, n);
+    const double hiCenter = m_engine->channelForEnergy(hiKeV, n);
+    if (loCenter < 0.0 || hiCenter > double(n - 1) || hiCenter < loCenter) return;
+
+    const double loFwhmCh = m_engine->fwhmAt(loKeV) / perCh;
+    const double hiFwhmCh = m_engine->fwhmAt(hiKeV) / perCh;
+    const int a = qMax(0, int(std::floor(loCenter - 5.0 * loFwhmCh)));
+    const int b = qMin(n - 1, int(std::ceil(hiCenter + 3.0 * hiFwhmCh)));
+    if (b <= a) return;
+
+    if (first) *first = a;
+    if (last) *last = b;
+}
+
+QVector<QPair<int, int> > MainWindow::batchRoisForPeaks(const QVector<double> &peakKeV,
+                                                        int n) const
+{
+    QVector<QPair<int, int> > rois;
+    if (n < 8) return rois;
+    const double perCh = m_engine->keVPerChannel(n);
+    for (double keV : peakKeV) {
+        const double center = m_engine->channelForEnergy(keV, n);
+        if (center < 0.0 || center > double(n - 1)) continue;
+        double half = 8.0;
+        if (perCh > 0.0) {
+            const double fwhmCh = m_engine->fwhmAt(keV) / perCh;
+            if (fwhmCh > 0.0) half = qMax(8.0, 2.0 * fwhmCh);
+        }
+        int x1 = qMax(0, int(center - half));
+        int x2 = qMin(n - 1, int(center + half));
+        if (x2 - x1 + 1 < 8) continue;
+        bool merged = false;
+        for (QPair<int, int> &r : rois) {
+            if (x1 <= r.second + 4 && x2 >= r.first - 4) {
+                r.first = qMin(r.first, x1);
+                r.second = qMax(r.second, x2);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) rois.append(qMakePair(x1, x2));
+    }
+    std::sort(rois.begin(), rois.end(),
+              [](const QPair<int, int> &a, const QPair<int, int> &b) {
+                  return a.first < b.first;
+              });
+    return rois;
+}
+
+void MainWindow::onBatchReportClicked()
+{
+    if (m_batchRunning) {
+        statusBar()->showMessage(QStringLiteral("批量报告正在运行，请等待完成"), 4000);
+        return;
+    }
+    if (!m_fileList || m_fileList->count() == 0) {
+        QMessageBox::information(this, QStringLiteral("批量生成报告"),
+                                 QStringLiteral("请先选择能谱文件夹，并确认列表中有能谱文件。"));
+        return;
+    }
+
+    m_batchFiles.clear();
+    for (int i = 0; i < m_fileList->count(); ++i) {
+        const QString path = m_fileList->item(i)->data(Qt::UserRole).toString();
+        if (!path.isEmpty()) m_batchFiles << path;
+    }
+    if (m_batchFiles.isEmpty()) return;
+
+    m_batchOutDir = QDir(m_folderPath).filePath(QStringLiteral("GammaSense分析报告"));
+    QDir out(m_batchOutDir);
+    if (!out.exists() && !QDir().mkpath(m_batchOutDir)) {
+        QMessageBox::warning(this, QStringLiteral("批量生成报告"),
+                             QStringLiteral("无法创建报告目录：%1").arg(m_batchOutDir));
+        return;
+    }
+
+    // 批量专用窗格：没有可用的文件窗格时新建一个，处理结束后再移除
+    bool created = false;
+    SpectrumPane *work = nullptr;
+    for (SpectrumPane *p : m_panes) {
+        if (!p->live) { work = p; break; }
+    }
+    if (!work && m_panes.size() < 4) {
+        work = createSpectrumPane(m_paneHost);
+        m_panes.append(work);
+        relayoutPanes();
+        created = true;
+    }
+    if (!work) {
+        QMessageBox::information(this, QStringLiteral("批量生成报告"),
+                                 QStringLiteral("窗格已满且都在实时采集，请先关闭一个窗格。"));
+        return;
+    }
+    m_batchPane = work;
+    m_batchPaneCreated = created;
+
+    // 复用已有窗格时记下原视口，批量结束后还原；新建窗格无需还原
+    m_batchSavedScaleIndex = m_scaleCombo ? m_scaleCombo->currentIndex() : 0;
+    m_batchSavedAxis = false;
+    if (!created && work->axisX && work->axisY) {
+        m_batchSavedAxis = true;
+        m_batchSavedXMin = work->axisX->min();
+        m_batchSavedXMax = work->axisX->max();
+        m_batchSavedYMin = work->axisY->min();
+        m_batchSavedYMax = work->axisY->max();
+    }
+
+    m_batchRunning = true;
+    m_batchIndex = 0;
+    m_batchBtn->setEnabled(false);
+    if (m_roiFitAction) m_roiFitAction->setEnabled(false);
+    statusBar()->showMessage(
+        QStringLiteral("批量报告开始，共 %1 个文件，输出目录 %2")
+            .arg(m_batchFiles.size()).arg(m_batchOutDir), 6000);
+    batchExportAndAdvance();
+}
+
+/* 驱动批量流程的每一步：载入下一个文件，识别后拟合特征峰；拟合完成后由
+   dispatchNextFit 的静默分支再次调用本函数导出并推进。 */
+void MainWindow::batchExportAndAdvance()
+{
+    if (!m_batchRunning || !m_batchPane) return;
+
+    // 上一份谱的拟合已经结束，先导出报告
+    if (m_batchIndex > 0) {
+        setActivePane(m_batchPane);
+        const QString prev = m_batchFiles.at(m_batchIndex - 1);
+        QString base = QFileInfo(prev).completeBaseName();
+        base.remove(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]")));
+        if (base.length() > 80) base = base.left(80);
+        if (base.isEmpty()) base = QStringLiteral("谱%1").arg(m_batchIndex - 1);
+        QString pdfPath = QDir(m_batchOutDir).filePath(base + QStringLiteral(".pdf"));
+        int dup = 2;
+        while (QFileInfo(pdfPath).exists()) {
+            pdfPath = QDir(m_batchOutDir).filePath(
+                base + QStringLiteral("_%1.pdf").arg(dup++));
+        }
+        if (!writeAnalysisPdf(pdfPath)) {
+            m_analysisPage->printLine(
+                QStringLiteral("批量报告：%1 导出失败").arg(QFileInfo(prev).fileName()));
+        } else {
+            m_analysisPage->printLine(
+                QStringLiteral("批量报告：%1 已导出").arg(QFileInfo(pdfPath).fileName()));
+        }
+    }
+
+    if (m_batchIndex >= m_batchFiles.size()) {
+        batchFinish();
+        return;
+    }
+
+    const QString path = m_batchFiles.at(m_batchIndex);
+    setActivePane(m_batchPane);
+    QVector<double> data;
+    if (!readSpe(path, data) || data.size() < 2) {
+        m_analysisPage->printLine(
+            QStringLiteral("批量报告：%1 读取失败，已跳过").arg(QFileInfo(path).fileName()));
+        ++m_batchIndex;
+        QTimer::singleShot(0, this, &MainWindow::batchExportAndAdvance);
+        return;
+    }
+    const QDateTime start = cur().startTime;
+    const double seconds = cur().seconds;
+    const QString source = cur().source;
+    loadPane(m_batchPane, data, start, seconds, source);
+    setActivePane(m_batchPane);
+    syncAxisMode();
+    refreshPaneVisuals(m_batchPane);
+    m_analysisPage->printLine(
+        QStringLiteral("批量报告：正在处理 %1（%2/%3）")
+            .arg(QFileInfo(path).fileName()).arg(m_batchIndex + 1).arg(m_batchFiles.size()));
+    statusBar()->showMessage(
+        QStringLiteral("批量报告 %1/%2：%3")
+            .arg(m_batchIndex + 1).arg(m_batchFiles.size()).arg(QFileInfo(path).fileName()), 6000);
+
+    QVector<double> peaks;
+    QString err;
+    const double denom = seconds > 0.0 ? seconds : m_analysisPage->acquisitionSeconds();
+    if (!m_analysisPage->identifySpectrum(data, denom, &peaks, &err)) {
+        m_analysisPage->clearAnalysisResults();
+        m_analysisPage->printLine(
+            QStringLiteral("批量报告：%1 识别失败，%2").arg(QFileInfo(path).fileName()).arg(err));
+        peaks.clear();
+    }
+    // 无识别峰时保留全范围并采用对数纵轴，噪声峰与信号峰可在同一张图中辨认
+    const int wantScale = peaks.isEmpty() ? 1 : 0;
+    if (m_scaleCombo && m_scaleCombo->currentIndex() != wantScale)
+        m_scaleCombo->setCurrentIndex(wantScale);
+
+    // 有峰时按最低峰中心减五倍峰宽、最高峰中心加三倍峰宽裁剪
+    int viewFirst = 0, viewLast = data.size() - 1;
+    if (!peaks.isEmpty()) autoDisplayRange(data, peaks, &viewFirst, &viewLast);
+    if (viewLast > viewFirst && cur().axisX) {
+        cur().axisX->setRange(axisXFromChannel(viewFirst), axisXFromChannel(viewLast));
+        refreshSpectrumDisplay();
+        if (peaks.isEmpty()) {
+            m_analysisPage->printLine(
+                QStringLiteral("批量报告：无识别峰，显示区保持全范围，纵轴采用对数尺度"));
+        } else {
+            m_analysisPage->printLine(
+                QStringLiteral("批量报告：显示区 %1 至 %2 道，按识别峰中心与峰宽裁剪")
+                    .arg(viewFirst).arg(viewLast));
+        }
+    }
+
+    const QVector<QPair<int, int> > rois = batchRoisForPeaks(peaks, data.size());
+    if (rois.isEmpty()) {
+        m_analysisPage->printLine(QStringLiteral("批量报告：未找到可拟合的特征峰，仅导出识别表"));
+        ++m_batchIndex;
+        QTimer::singleShot(0, this, &MainWindow::batchExportAndAdvance);
+        return;
+    }
+    startRoiFitBatch(rois, true);
+}
+
+void MainWindow::batchFinish()
+{
+    if (!m_batchRunning) return;
+    m_batchRunning = false;
+    if (m_batchBtn) m_batchBtn->setEnabled(true);
+    if (m_roiFitAction) m_roiFitAction->setEnabled(true);
+    // 恢复用户进入批量前的纵轴模式
+    if (m_scaleCombo && m_scaleCombo->currentIndex() != m_batchSavedScaleIndex)
+        m_scaleCombo->setCurrentIndex(m_batchSavedScaleIndex);
+    SpectrumPane *batch = m_batchPane;
+    m_batchPane = nullptr;
+    if (batch && m_batchPaneCreated) {
+        const int idx = m_panes.indexOf(batch);
+        if (idx >= 0) {
+            closePane(batch, true);
+            relayoutPanes();
+        }
+    } else if (batch && m_batchSavedAxis && batch->axisX && batch->axisY) {
+        // 复用窗格还原批量前的视口，不保留裁剪后的显示区
+        batch->axisX->setRange(m_batchSavedXMin, m_batchSavedXMax);
+        batch->axisY->setRange(m_batchSavedYMin, m_batchSavedYMax);
+    }
+    m_batchSavedAxis = false;
+    statusBar()->showMessage(
+        QStringLiteral("批量报告完成，共处理 %1 个文件，报告保存在 %2")
+            .arg(m_batchFiles.size()).arg(m_batchOutDir), 10000);
+    m_batchFiles.clear();
+}
+
 QVector<QPair<int, int> > MainWindow::collectFitRois() const
 {
     // 已标记的多个区域全部纳入，拖框选区若未被某个标记覆盖则追加一个
@@ -2171,6 +2895,10 @@ void MainWindow::dispatchNextFit()
                 // 全部失败时保留上一帧结果，不把卡片换成失败提示
                 cur().fitRecords = cur().fitRefreshBackup;
                 cur().fitRefreshBackup.clear();
+            }
+            if (m_batchRunning && m_batchPane && &cur() == m_batchPane) {
+                ++m_batchIndex;
+                QTimer::singleShot(0, this, &MainWindow::batchExportAndAdvance);
             }
             return;
         }

@@ -1,5 +1,5 @@
 #QT       += core gui
-QT       += core gui widgets charts serialport
+QT       += core gui widgets charts serialport printsupport
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 

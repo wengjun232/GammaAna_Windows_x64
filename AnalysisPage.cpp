@@ -23,6 +23,7 @@
 #include <QVBoxLayout>
 
 #include <utility>
+#include <algorithm>
 
 AnalysisPage::AnalysisPage(SpectrumEngine *engine, QWidget *parent)
     : QWidget(parent), m_engine(engine)
@@ -33,8 +34,6 @@ AnalysisPage::AnalysisPage(SpectrumEngine *engine, QWidget *parent)
     m_appCombo->setCurrentIndex(0);
 
     note(QStringLiteral("默认全库识别，分析对象为当前谱"));
-    printLine(m_engine->responseSummary());
-    printLine(QStringLiteral("默认识别集为全部核素，需要按场景收窄时在标签组中选择对应分组"));
 }
 
 AnalysisPage::~AnalysisPage() = default;
@@ -218,21 +217,20 @@ void AnalysisPage::onDeconvolve()
              .arg(res.peaks.size()));
 }
 
-void AnalysisPage::onIdentify()
+/* 识别结果统一在这里填表，供按钮触发与批量处理共用。peakKeV 收集所有核素
+   命中峰能量，批量流程据此定位峰附近的道址区间；seconds 为分母折算事例率。 */
+bool AnalysisPage::identifySpectrum(const QVector<double> &raw, double seconds,
+                                    QVector<double> *peakKeV, QString *err)
 {
-    const QVector<double> raw = analysisSpectrum();
     if (raw.size() < 2) {
-        warn(QStringLiteral("能谱数据不足，请先采集或读取能谱文件"));
-        return;
+        if (err) *err = QStringLiteral("能谱数据不足，请先采集或读取能谱文件");
+        return false;
     }
     SpIdentifyResult res;
-    QString err;
-    if (!m_engine->identify(raw, m_appCombo->currentText(), &res, &err)) {
-        warn(err);
-        return;
-    }
+    if (!m_engine->identify(raw, m_appCombo->currentText(), &res, err))
+        return false;
 
-    const double seconds = acquisitionSeconds();
+    const double denom = seconds > 0.0 ? seconds : 1.0;
     m_deconResults = false;
     m_deconEnergies.clear();
     emit peakMarkCleared();
@@ -241,36 +239,108 @@ void AnalysisPage::onIdentify()
     m_idMatchedKeV.clear();
     m_idNuclides.reserve(res.nuclides.size());
     m_idMatchedKeV.reserve(res.nuclides.size());
-    setHeaders(m_resultTable, QStringList()
-               << QStringLiteral("核素") << QStringLiteral("活度 Bq")
-               << QStringLiteral("强度 count") << QStringLiteral("时间强度 cps")
-               << QStringLiteral("相对强度") << QStringLiteral("z")
-               << QStringLiteral("置信度"));
+    m_idTableHeaders = QStringList()
+        << QStringLiteral("核素") << QStringLiteral("活度 Bq")
+        << QStringLiteral("事例率 cps") << QStringLiteral("相对强度")
+        << QStringLiteral("显著性") << QStringLiteral("置信度");
+    setHeaders(m_resultTable, m_idTableHeaders);
+    m_idTableRows.clear();
     m_resultTable->setRowCount(res.nuclides.size());
     for (int i = 0; i < res.nuclides.size(); ++i) {
         const SpNuclideRow &r = res.nuclides.at(i);
         m_idNuclides << r.name;
         m_idMatchedKeV << r.matchedKeV;
-        put(m_resultTable, i, 0, r.name);
-        put(m_resultTable, i, 1, QString::number(r.activity, 'e', 3));
-        put(m_resultTable, i, 2, QString::number(r.strength_counts, 'e', 3));
-        put(m_resultTable, i, 3, QString::number(r.strength_counts / seconds, 'e', 3));
-        put(m_resultTable, i, 4, QString::number(r.relative_strength, 'f', 3));
-        put(m_resultTable, i, 5, QString::number(r.z, 'f', 2));
-        put(m_resultTable, i, 6, QString::number(r.confidence, 'f', 4));
-        printLine(QStringLiteral("%1  活度 %2 Bq  强度 %3 count  时间强度 %4 cps")
+        QStringList row;
+        row << r.name;
+        row << QString::number(r.activity, 'e', 3);
+        row << QString::number(r.strength_counts / denom, 'e', 3);
+        row << QString::number(r.relative_strength, 'f', 3);
+        row << QString::number(r.z, 'f', 2);
+        row << QString::number(r.confidence, 'f', 4);
+        for (int c = 0; c < row.size(); ++c) put(m_resultTable, i, c, row.at(c));
+        m_idTableRows << row;
+        printLine(QStringLiteral("%1  活度 %2 Bq  事例率 %3 cps")
                       .arg(r.name)
                       .arg(r.activity, 0, 'e', 3)
-                      .arg(r.strength_counts, 0, 'e', 3)
-                      .arg(r.strength_counts / seconds, 0, 'e', 3));
+                      .arg(r.strength_counts / denom, 0, 'e', 3));
     }
     printLine(QStringLiteral("核素识别：命中 %1 个，识别库 %2 列，未解释峰 %3 个，采集时长 %4 s")
                   .arg(res.nuclides.size()).arg(res.librarySize)
                   .arg(res.nUnexplained).arg(seconds, 0, 'f', 2));
+    if (peakKeV) {
+        for (const SpNuclideRow &r : res.nuclides) {
+            for (double keV : r.matchedKeV) {
+                bool dup = false;
+                for (double e : *peakKeV) {
+                    if (qAbs(e - keV) < 2.0) { dup = true; break; }
+                }
+                if (!dup) *peakKeV << keV;
+            }
+        }
+        std::sort(peakKeV->begin(), peakKeV->end());
+    }
+    return true;
+}
+
+void AnalysisPage::onIdentify()
+{
+    const QVector<double> raw = analysisSpectrum();
+    const double seconds = acquisitionSeconds();
+    QString err;
+    if (!identifySpectrum(raw, seconds, nullptr, &err)) {
+        warn(err);
+        return;
+    }
     printLine(QStringLiteral("识别库已纳入全部内置核素，低于低能截止阈值的光子线与 511 keV 共享线不参与识别"));
     printLine(QStringLiteral("单击结果表中的核素行，标出该核素在谱中可辨认的特征峰"));
     note(QStringLiteral("核素识别完成，命中 %1 个，单击核素行可标出该核素的可见峰位")
-             .arg(res.nuclides.size()));
+             .arg(m_idNuclides.size()));
+}
+
+QStringList AnalysisPage::identifiedNuclides() const
+{
+    QStringList out;
+    if (!m_idResults) return out;
+    for (const QString &name : m_idNuclides) {
+        if (!name.isEmpty() && !out.contains(name)) out << name;
+    }
+    return out;
+}
+
+QStringList AnalysisPage::resultHeaders() const
+{
+    QStringList headers;
+    if (!m_resultTable) return headers;
+    for (int c = 0; c < m_resultTable->columnCount(); ++c) {
+        QTableWidgetItem *item = m_resultTable->horizontalHeaderItem(c);
+        headers << (item ? item->text() : QString());
+    }
+    return headers;
+}
+
+QVector<QStringList> AnalysisPage::resultRows() const
+{
+    QVector<QStringList> rows;
+    if (!m_resultTable) return rows;
+    for (int r = 0; r < m_resultTable->rowCount(); ++r) {
+        QStringList row;
+        for (int c = 0; c < m_resultTable->columnCount(); ++c) {
+            QTableWidgetItem *item = m_resultTable->item(r, c);
+            row << (item ? item->text() : QString());
+        }
+        rows << row;
+    }
+    return rows;
+}
+
+QStringList AnalysisPage::identifiedTableHeaders() const
+{
+    return m_idTableHeaders;
+}
+
+QVector<QStringList> AnalysisPage::identifiedTableRows() const
+{
+    return m_idTableRows;
 }
 
 void AnalysisPage::note(const QString &text)
@@ -359,6 +429,8 @@ void AnalysisPage::clearAnalysisResults()
     m_idResults = false;
     m_idNuclides.clear();
     m_idMatchedKeV.clear();
+    m_idTableHeaders.clear();
+    m_idTableRows.clear();
     m_resultTable->clear();
     m_resultTable->setRowCount(0);
     m_resultTable->setColumnCount(0);

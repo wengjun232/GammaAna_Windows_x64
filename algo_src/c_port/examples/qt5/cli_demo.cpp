@@ -149,7 +149,7 @@ int main(int argc, char **argv)
             qInfo() << "  " << u.name
                     << "活度" << u.activity
                     << "强度" << u.strength_counts
-                    << "z" << u.z
+                    << "显著性" << u.z
                     << "置信度" << u.confidence;
         }
         sp_response_free(&irsp);

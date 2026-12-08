@@ -15,9 +15,11 @@
 #include <QFileDialog>
 #include <QFrame>
 #include <QGridLayout>
+#include <QImage>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineSeries>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMessageBox>
@@ -52,6 +54,7 @@ Q_DECLARE_METATYPE(czt::FitResult)
 Q_DECLARE_METATYPE(std::vector<double>)
 
 class QGraphicsItem;
+class QPainter;
 
 /* 每个窗格持有自己完整的谱数据、图表、拟合结果与选区状态。MainWindow 的
    分析函数始终作用于当前活动窗格，用户在任一窗格上操作时该窗格自动成为
@@ -159,6 +162,8 @@ private slots:
     void onStopConditionSettings();
     void onClearClicked();
     void onSaveClicked();
+    void onExportAnalysisPng();
+    void onExportAnalysisPdf();
     void onReadSpeClicked();
     void onRoiFitClicked();
     void onCancelFittingClicked();
@@ -185,6 +190,10 @@ private slots:
     void onShowMdsSettings();
     void onShowCalibration();
     void onExportResponse();
+    void onChooseFolderClicked();
+    void onCloseFolderClicked();
+    void onFolderFileClicked(QListWidgetItem *item);
+    void onBatchReportClicked();
 
 private:
     // 协议命令发送函数
@@ -223,10 +232,33 @@ private:
     void refreshPaneVisuals(SpectrumPane *pane);
     SpectrumPane &cur() const { return *m_panes.at(m_activePane); }
     void resetBackgroundBaseline();
+    void revealFolderPanel();
+    QSize exportCanvasSize() const;
+    void paintExportHeader(QPainter *painter, int width) const;
+    QStringList fitExportHeaders() const;
+    QVector<QStringList> fitExportRows() const;
+    void paintExportTable(QPainter *painter, int y, int width, const QString &title,
+                          const QStringList &headers, const QVector<QStringList> &rows,
+                          int *heightOut) const;
+    void paintExportFitResults(QPainter *painter, int y, int width, int *heightOut) const;
+    void paintExportNuclideTable(QPainter *painter, int y, int width, int *heightOut) const;
+    QImage composeAnalysisImage() const;
+    QString exportBaseName() const;
+    bool writeAnalysisPng(const QString &path, QSize *size = nullptr);
+    bool writeAnalysisPdf(const QString &path);
 
     QVector<QPair<int, int> > collectFitRois() const;
     void startRoiFitBatch(const QVector<QPair<int, int> > &rois,
                           bool silent = false);
+    // 批量报告流程
+    void batchExportAndAdvance();
+    void batchFinish();
+    QVector<QPair<int, int> > batchRoisForPeaks(const QVector<double> &peakKeV,
+                                                int n) const;
+    // 批量报告显示区：跳过低能噪声堆积，右端收到最高识别峰之外
+    void autoDisplayRange(const QVector<double> &data,
+                          const QVector<double> &peakKeV,
+                          int *first, int *last) const;
     void requestLiveFitRefresh();
     void dispatchNextFit();
     void clearFitCurves();
@@ -262,8 +294,26 @@ private:
     bool m_energyAxis = false;
 
     QSplitter *m_mainSplitter = nullptr;
+    QSplitter *m_rightSplitter = nullptr;
     QWidget *m_paneHost = nullptr;
     QGridLayout *m_paneGrid = nullptr;
+    QWidget *m_folderPanel = nullptr;
+    QLabel *m_folderPathLabel = nullptr;
+    QListWidget *m_fileList = nullptr;
+    QString m_folderPath;
+    QPushButton *m_batchBtn = nullptr;
+    // 文件夹批量报告：逐文件识别与峰附近拟合的驱动状态
+    bool m_batchRunning = false;
+    QStringList m_batchFiles;
+    int m_batchIndex = 0;
+    QString m_batchOutDir;
+    SpectrumPane *m_batchPane = nullptr;
+    bool m_batchPaneCreated = false;
+    // 批量期间被复用的窗格在结束后恢复原视口范围
+    int m_batchSavedScaleIndex = 0;
+    bool m_batchSavedAxis = false;
+    double m_batchSavedXMin = 0.0, m_batchSavedXMax = 1.0;
+    double m_batchSavedYMin = 0.0, m_batchSavedYMax = 1.0;
     QVector<SpectrumPane *> m_panes;
     int m_activePane = 0;
     SpectrumPane *m_fitTargetPane = nullptr;
