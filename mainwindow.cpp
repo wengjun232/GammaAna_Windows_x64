@@ -2519,8 +2519,8 @@ void MainWindow::onFolderFileClicked(QListWidgetItem *item)
     statusBar()->showMessage(QStringLiteral("已打开 %1").arg(source), 4000);
 }
 
-/* 批量报告：按识别出的特征峰能量定位道址区间。半宽取峰宽的两倍并设下限，
-   相邻或重叠的区间合并，避免同一峰被重复拟合。 */
+/* 批量报告：按识别出的特征峰能量定位道址区间。峰前取三倍峰宽覆盖低能
+   拖尾，峰后取一点五倍峰宽，均设下限；相邻或重叠的区间合并，避免同一峰重复拟合。 */
 /* 批量报告显示区由识别峰的道址与峰宽确定。左端取最低能峰中心减去五倍
    峰宽，右端取最高能峰中心加上三倍峰宽，低能端的电子学噪声因落在显示区
    之外而不进入报告图。无识别峰时保持全范围。 */
@@ -2561,13 +2561,17 @@ QVector<QPair<int, int> > MainWindow::batchRoisForPeaks(const QVector<double> &p
     for (double keV : peakKeV) {
         const double center = m_engine->channelForEnergy(keV, n);
         if (center < 0.0 || center > double(n - 1)) continue;
-        double half = 8.0;
+        // 峰前留三倍峰宽以覆盖低能拖尾并提供本底取样，峰后留一点五倍峰宽
+        double leftPad = 8.0, rightPad = 8.0;
         if (perCh > 0.0) {
             const double fwhmCh = m_engine->fwhmAt(keV) / perCh;
-            if (fwhmCh > 0.0) half = qMax(8.0, 2.0 * fwhmCh);
+            if (fwhmCh > 0.0) {
+                leftPad = qMax(8.0, 3.0 * fwhmCh);
+                rightPad = qMax(8.0, 1.5 * fwhmCh);
+            }
         }
-        int x1 = qMax(0, int(center - half));
-        int x2 = qMin(n - 1, int(center + half));
+        int x1 = qMax(0, int(std::floor(center - leftPad)));
+        int x2 = qMin(n - 1, int(std::ceil(center + rightPad)));
         if (x2 - x1 + 1 < 8) continue;
         bool merged = false;
         for (QPair<int, int> &r : rois) {
