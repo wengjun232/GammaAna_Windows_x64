@@ -93,9 +93,11 @@ private:
     void printLine(const QString &line);
     QVector<double> providerSpectrum() const;
     QVector<double> loadSpectrumFile(const QString &path, bool *ok) const;
-    bool readMappingFromPaths(const QStringList &paths, QString *err);
+    bool readMappingFromPaths(const QStringList &paths, double *offset,
+                              double *fullScale, QString *err);
     bool deriveScaleFromPeaks(QString *err);
     QVector<QPointF> calibrationPoints(QVector<int> *indices = nullptr) const;
+    int calibrationChannelCount() const;
     void addEntry(const QVector<double> &raw, const QString &source);
     void clearFitResults();
 

@@ -151,6 +151,41 @@ double estimatePeakChannel(const QVector<double> &raw, int lo, int hi, bool *ok)
     return weighted / sum;
 }
 
+/* 本次刻度点的最小二乘直线。输入只有实测峰中心道址与标称能量，不读取
+   窗口里的标度、SPE 文件头标度或上一轮刻度结果。 */
+bool fitCalibrationLine(const QVector<QPointF> &points,
+                        double *slope, double *intercept, QString *err)
+{
+    if (slope) *slope = 0.0;
+    if (intercept) *intercept = 0.0;
+    const int m = points.size();
+    if (m < 2) {
+        if (err) *err = QStringLiteral("至少需要两张谱的峰道址区间内存在有效峰");
+        return false;
+    }
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    for (const QPointF &p : points) {
+        sx += p.x();
+        sy += p.y();
+        sxx += p.x() * p.x();
+        sxy += p.x() * p.y();
+    }
+    const double denom = double(m) * sxx - sx * sx;
+    if (!(denom > 0.0)) {
+        if (err) *err = QStringLiteral("峰道址过于集中，无法求能量标度");
+        return false;
+    }
+    const double a = (double(m) * sxy - sx * sy) / denom;
+    const double b = (sy - a * sx) / double(m);
+    if (!(a > 0.0)) {
+        if (err) *err = QStringLiteral("拟合得到的每道能量不为正，请检查峰道址区间");
+        return false;
+    }
+    if (slope) *slope = a;
+    if (intercept) *intercept = b;
+    return true;
+}
+
 }  // namespace
 
 CalibrationDialog::CalibrationDialog(SpectrumEngine *engine, QWidget *parent)
@@ -188,11 +223,10 @@ CalibrationDialog::CalibrationDialog(SpectrumEngine *engine, QWidget *parent)
     refreshResponseUi();
     refreshAllCharts();
     m_plotTimer->stop();
-    note(QStringLiteral("道址能量映射已就绪，满量程 %1 keV；响应矩阵为 %2，效率曲线 %3 保持原值")
-             .arg(m_engine->fullScaleKeV(), 0, 'f', 1)
+    note(QStringLiteral("刻度窗口已就绪；响应矩阵为 %1，效率曲线 %2 保持原值")
              .arg(m_engine->responseSummary())
              .arg(m_engine->efficiencySource()));
-    printLine(QStringLiteral("能量刻度窗口已就绪；道址能量映射与响应矩阵更新分开操作"));
+    printLine(QStringLiteral("每次刻度只按本次导入谱的峰道址与标称能量求标度，不使用已有刻度结果"));
 }
 
 CalibrationDialog::~CalibrationDialog() = default;
@@ -226,7 +260,7 @@ void CalibrationDialog::buildUi()
     leftLayout->setContentsMargins(0, 0, 6, 0);
     leftLayout->setSpacing(10);
 
-    // 道址与能量映射。本轮刻度只建立满量程、零点与各道数下的每道能量关系，
+    // 道址与能量映射。文件头标度仅供核对；刻度标度只由本次刻度点拟合得到，
     // 不读取源活度，也不改动效率曲线与响应矩阵。
     QGroupBox *mapBox = new QGroupBox(QStringLiteral("道址与能量映射"), this);
     QVBoxLayout *map = new QVBoxLayout(mapBox);
@@ -234,9 +268,9 @@ void CalibrationDialog::buildUi()
     map->setSpacing(4);
 
     QHBoxLayout *mapBtnRow = new QHBoxLayout();
-    QPushButton *readMapFile = new QPushButton(QStringLiteral("从 SPE 读取"), mapBox);
+    QPushButton *readMapFile = new QPushButton(QStringLiteral("核对 SPE 文件头"), mapBox);
     readMapFile->setObjectName(QStringLiteral("readMappingFileBtn"));
-    QPushButton *readMapDir = new QPushButton(QStringLiteral("从目录读取"), mapBox);
+    QPushButton *readMapDir = new QPushButton(QStringLiteral("核对目录文件头"), mapBox);
     readMapDir->setObjectName(QStringLiteral("readMappingDirBtn"));
     mapBtnRow->addWidget(readMapFile);
     mapBtnRow->addWidget(readMapDir);
@@ -502,12 +536,13 @@ void CalibrationDialog::onAxisChanged()
     if (m_plotTimer) m_plotTimer->start();
 }
 
-/* 从 SPE 文件头读取道址与能量映射。三张刻度谱应使用同一组满量程与零点，
-   不一致时直接提示，避免把其中一张谱的映射套到其余谱上。 */
-bool CalibrationDialog::readMappingFromPaths(const QStringList &paths, QString *err)
+/* SPE 文件头的标度只用于核对，不写入窗口参数或引擎标度。 */
+bool CalibrationDialog::readMappingFromPaths(const QStringList &paths,
+                                            double *offset, double *fullScale,
+                                            QString *err)
 {
-    double offset = 0.0;
-    double fullScale = 0.0;
+    double localOffset = 0.0;
+    double localFullScale = 0.0;
     int used = 0;
     for (const QString &path : paths) {
         spectrum_io::Meta meta;
@@ -519,10 +554,10 @@ bool CalibrationDialog::readMappingFromPaths(const QStringList &paths, QString *
         }
         const double fs = meta.offsetKeV + meta.binKeV * double(meta.counts.size());
         if (used == 0) {
-            offset = meta.offsetKeV;
-            fullScale = fs;
-        } else if (std::fabs(meta.offsetKeV - offset) > 0.01 ||
-                   std::fabs(fs - fullScale) > 0.01) {
+            localOffset = meta.offsetKeV;
+            localFullScale = fs;
+        } else if (std::fabs(meta.offsetKeV - localOffset) > 0.01 ||
+                   std::fabs(fs - localFullScale) > 0.01) {
             if (err) *err = QStringLiteral("所选 SPE 的道数与能量映射不一致，请只选择同一套刻度的谱文件");
             return false;
         }
@@ -532,28 +567,30 @@ bool CalibrationDialog::readMappingFromPaths(const QStringList &paths, QString *
         if (err) *err = QStringLiteral("未选择 SPE 文件");
         return false;
     }
-    if (!(fullScale > offset)) {
+    if (!(localFullScale > localOffset)) {
         if (err) *err = QStringLiteral("SPE 文件头给出的满量程无效");
         return false;
     }
-    m_fullScale->setValue(fullScale);
-    m_offset->setValue(offset);
+    if (offset) *offset = localOffset;
+    if (fullScale) *fullScale = localFullScale;
     return true;
 }
 
 void CalibrationDialog::onReadMappingFile()
 {
     const QStringList paths = QFileDialog::getOpenFileNames(
-        this, QStringLiteral("选择用于读取道址能量映射的 SPE 文件"),
+        this, QStringLiteral("选择用于核对文件头的 SPE 文件"),
         QString(), QStringLiteral("SPE 能谱 (*.spe *.SPE);;所有文件 (*)"));
     if (paths.isEmpty()) return;
     QString err;
-    if (!readMappingFromPaths(paths, &err)) {
+    double offset = 0.0, fullScale = 0.0;
+    if (!readMappingFromPaths(paths, &offset, &fullScale, &err)) {
         warn(err);
         return;
     }
-    refreshAllCharts();
-    note(QStringLiteral("已按 SPE 文件头更新道址能量映射，效率曲线与响应矩阵未改动"));
+    printLine(QStringLiteral("SPE 文件头标度：零点 %1 keV，满量程 %2 keV，仅供核对")
+                  .arg(offset, 0, 'f', 3).arg(fullScale, 0, 'f', 3));
+    note(QStringLiteral("已核对文件头标度；刻度仍按本次峰道址与标称能量独立拟合"));
 }
 
 void CalibrationDialog::onReadMappingDir()
@@ -571,13 +608,14 @@ void CalibrationDialog::onReadMappingDir()
         return;
     }
     QString err;
-    if (!readMappingFromPaths(paths, &err)) {
+    double offset = 0.0, fullScale = 0.0;
+    if (!readMappingFromPaths(paths, &offset, &fullScale, &err)) {
         warn(err);
         return;
     }
-    refreshAllCharts();
-    note(QStringLiteral("已按目录内 %1 个 SPE 更新道址能量映射，效率曲线与响应矩阵未改动")
-             .arg(paths.size()));
+    printLine(QStringLiteral("目录内 %1 个 SPE 的文件头标度：零点 %2 keV，满量程 %3 keV，仅供核对")
+                  .arg(paths.size()).arg(offset, 0, 'f', 3).arg(fullScale, 0, 'f', 3));
+    note(QStringLiteral("已核对文件头标度；刻度仍按本次峰道址与标称能量独立拟合"));
 }
 
 /* 用户给出的峰道址区间只用于求能量标度。先在每段区间内求峰中心，再对
@@ -601,43 +639,29 @@ QVector<QPointF> CalibrationDialog::calibrationPoints(QVector<int> *indices) con
     return points;
 }
 
+int CalibrationDialog::calibrationChannelCount() const
+{
+    for (const CalibrationEntry &e : m_entries) {
+        if (e.raw.size() >= 2) return e.raw.size();
+    }
+    const QVector<double> cur = providerSpectrum();
+    return cur.size() >= 2 ? cur.size() : 8192;
+}
+
 bool CalibrationDialog::deriveScaleFromPeaks(QString *err)
 {
     QVector<int> indices;
     const QVector<QPointF> points = calibrationPoints(&indices);
-    QVector<double> channels;
-    QVector<double> energies;
     for (int i = 0; i < points.size(); ++i) {
-        channels.append(points.at(i).x());
-        energies.append(points.at(i).y());
         if (i < indices.size()) m_entries[indices.at(i)].peakChannel = points.at(i).x();
     }
-    if (channels.size() < 2) {
-        if (err) *err = QStringLiteral("至少需要两张谱的峰道址区间内存在有效峰");
+    double slope = 0.0, intercept = 0.0;
+    if (!fitCalibrationLine(points, &slope, &intercept, err)) return false;
+    if (m_entries.isEmpty() || m_entries.first().raw.size() < 2) {
+        if (err) *err = QStringLiteral("缺少有效的刻度谱数据");
         return false;
     }
-
-    const int m = channels.size();
-    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-    for (int i = 0; i < m; ++i) {
-        sx += channels.at(i);
-        sy += energies.at(i);
-        sxx += channels.at(i) * channels.at(i);
-        sxy += channels.at(i) * energies.at(i);
-    }
-    const double denom = double(m) * sxx - sx * sx;
-    if (!(denom > 0.0)) {
-        if (err) *err = QStringLiteral("峰道址过于集中，无法求能量标度");
-        return false;
-    }
-    const double slope = (double(m) * sxy - sx * sy) / denom;
-    const double intercept = (sy - slope * sx) / double(m);
-    if (!(slope > 0.0)) {
-        if (err) *err = QStringLiteral("拟合得到的每道能量不为正，请检查峰道址区间");
-        return false;
-    }
-    const int nRaw = m_entries.first().raw.size();
-    const double fullScale = intercept + slope * double(nRaw);
+    const double fullScale = intercept + slope * double(m_entries.first().raw.size());
     if (!(fullScale > intercept)) {
         if (err) *err = QStringLiteral("拟合得到的满量程无效");
         return false;
@@ -645,6 +669,12 @@ bool CalibrationDialog::deriveScaleFromPeaks(QString *err)
 
     m_fullScale->setValue(fullScale);
     m_offset->setValue(intercept);
+    /* spinbox 的显示位数会截断拟合值，这里用未截断的值覆盖，保证后续
+       峰拟合、显示、解谱与结果文件保存的都是本次拟合标度。 */
+    if (m_engine) {
+        m_engine->setEnergyAxis(fullScale, intercept);
+        emit axisChanged();
+    }
     return true;
 }
 
@@ -777,9 +807,13 @@ void CalibrationDialog::onRunCalibration()
         warn(QStringLiteral("至少需要两种不同核素的刻度谱"));
         return;
     }
-    /* 已填写峰道址区间时，先按实测峰中心修正能量标度，再做峰拟合。 */
+    /* 每次刻度都只用本次导入谱的峰道址与标称能量重新拟合标度，拟合不成
+       功就不进入峰拟合，也不把已有标度写入刻度结果文件。 */
     QString scaleErr;
-    deriveScaleFromPeaks(&scaleErr);
+    if (!deriveScaleFromPeaks(&scaleErr)) {
+        warn(QStringLiteral("本次刻度未能求得道址能量对应关系：%1").arg(scaleErr));
+        return;
+    }
 
     m_engine->resetCalibration();
     int points = 0;
@@ -835,6 +869,9 @@ void CalibrationDialog::onLoadCal()
     if (!m_engine->loadCalibration(p, &err)) { warn(err); return; }
     m_calPathEdit->setText(p);
     m_engine->setCalibrationPath(p);
+    m_fullScale->setValue(m_engine->fullScaleKeV());
+    m_offset->setValue(m_engine->offsetKeV());
+    m_engine->setEnergyAxis(m_engine->fullScaleKeV(), m_engine->offsetKeV());
     m_calDone = true;
     clearFitResults();
     refreshResponseUi();
@@ -1239,29 +1276,21 @@ void CalibrationDialog::rebuildResultChart()
     chart->legend()->setVisible(true);
     chart->legend()->setAlignment(Qt::AlignBottom);
 
-    const double offset = m_offset->value();
-    const double fullScale = m_fullScale->value();
-    int nRaw = 0;
-    for (const CalibrationEntry &e : m_entries) {
-        if (e.raw.size() >= 2) { nRaw = e.raw.size(); break; }
-    }
-    if (nRaw < 2) {
-        const QVector<double> cur = providerSpectrum();
-        nRaw = cur.size() >= 2 ? cur.size() : 8192;
-    }
-    const double slope = (fullScale - offset) / double(nRaw);
-
     const QVector<QPointF> points = calibrationPoints();
+    const int nRaw = calibrationChannelCount();
+    double slope = 0.0, offset = 0.0;
+    QString fitErr;
+    const bool hasFit = fitCalibrationLine(points, &slope, &offset, &fitErr);
     double chMax = 0.0, eMax = 0.0;
     for (const QPointF &p : points) {
         chMax = qMax(chMax, p.x());
         eMax = qMax(eMax, p.y());
     }
     if (chMax <= 0.0) chMax = double(nRaw) * 0.6;
-    if (eMax <= 0.0) eMax = fullScale * 0.6;
+    if (eMax <= 0.0) eMax = 100.0;
     const double xHi = chMax * 1.10;
-    const double yLo = qMin(0.0, offset);
-    const double yHi = qMax(eMax * 1.10, offset + slope * xHi);
+    const double yLo = hasFit ? qMin(0.0, offset) : 0.0;
+    const double yHi = qMax(eMax * 1.10, hasFit ? offset + slope * xHi : 0.0);
 
     QValueAxis *axisX = new QValueAxis();
     QFont titleFont = axisX->titleFont();
@@ -1296,40 +1325,38 @@ void CalibrationDialog::rebuildResultChart()
     scatter->attachAxis(axisX);
     scatter->attachAxis(axisY);
 
-    QLineSeries *line = new QLineSeries();
-    line->setName(QStringLiteral("拟合直线"));
-    QPen pen(QColor(0xc0392b));
-    pen.setWidthF(2.0);
-    line->setPen(pen);
-    line->append(0.0, offset);
-    line->append(xHi, offset + slope * xHi);
-    chart->addSeries(line);
-    line->attachAxis(axisX);
-    line->attachAxis(axisY);
+    if (hasFit) {
+        QLineSeries *line = new QLineSeries();
+        line->setName(QStringLiteral("拟合直线"));
+        QPen pen(QColor(0xc0392b));
+        pen.setWidthF(2.0);
+        line->setPen(pen);
+        line->append(0.0, offset);
+        line->append(xHi, offset + slope * xHi);
+        chart->addSeries(line);
+        line->attachAxis(axisX);
+        line->attachAxis(axisY);
+    }
 }
 
 void CalibrationDialog::refreshCurveInfo()
 {
     if (!m_curveInfo) return;
-    const double offset = m_offset->value();
-    const double fullScale = m_fullScale->value();
-    int nRaw = 0;
-    for (const CalibrationEntry &e : m_entries) {
-        if (e.raw.size() >= 2) { nRaw = e.raw.size(); break; }
-    }
-    if (nRaw < 2) {
-        const QVector<double> cur = providerSpectrum();
-        nRaw = cur.size() >= 2 ? cur.size() : 8192;
-    }
-    const double perCh = (fullScale - offset) / double(nRaw);
     const QVector<QPointF> points = calibrationPoints();
+    double slope = 0.0, offset = 0.0;
+    QString err;
+    if (!fitCalibrationLine(points, &slope, &offset, &err)) {
+        m_curveInfo->setText(
+            QStringLiteral("本次刻度点不足，未生成拟合直线；导入刻度谱并填写峰道址区间后自动更新。效率曲线与响应矩阵保持原值。"));
+        return;
+    }
     QStringList parts;
     for (const QPointF &p : points) {
         parts << QStringLiteral("%1 道对应 %2 keV")
                     .arg(p.x(), 0, 'f', 1).arg(p.y(), 0, 'f', 2);
     }
     QString text = QStringLiteral("拟合直线每道 %1 keV，零点 %2 keV；刻度点 %3 个。")
-                       .arg(perCh, 0, 'f', 6).arg(offset, 0, 'f', 3)
+                       .arg(slope, 0, 'f', 6).arg(offset, 0, 'f', 3)
                        .arg(points.size());
     if (!parts.isEmpty())
         text += parts.join(QStringLiteral("，")) + QStringLiteral("。");
