@@ -6,6 +6,10 @@
 // GammaSense / ORTEC MAESTRO 的 $SPEC_ID:、$SPEC_REM:、$DATE_MEA:、
 // $MEAS_TIM:、$DATA:、$ROI:、$PRESETS:、$ENER_FIT:、$MCA_CAL:、
 // $SHAPE_CAL: 各段，CRLF 换行，数据每行一个右对齐计数。
+// MCA 文本谱以实测文件
+// E:/CZT_test/2026-12-03/1000V-KIP-PREAMP-10-10-5.mca 为准，读取
+// <<PMCA SPECTRUM>>、<<ROI>>、<<DATA>> 至 <<END>> 之间的段落，尾部
+// <<DP5 CONFIGURATION>> 与 <<DPP STATUS>> 不参与解析。
 // 另支持 CSV、纯文本单列谱与 JSON。只处理能谱数据，不涉及硬件通讯。
 
 #include <QByteArray>
@@ -367,6 +371,87 @@ inline bool parsePlain(const QStringList &lines, Meta *out)
     return out->counts.size() >= 2;
 }
 
+/* Amptek PMCA 文本谱。首行为 <<PMCA SPECTRUM>>，头部用 KEY - VALUE 给出
+   采集信息，<<ROI>> 段每行一个起止道址，<<DATA>> 段每行一个计数，到
+   <<END>> 结束。文件尾部的配置与状态段含非 UTF-8 字节和大量非谱数据，
+   按单字节 Latin-1 读入后只解析上述三段。该格式不携带能量刻度，标度
+   沿用界面当前值或刻度结果。 */
+inline bool parsePmca(const QByteArray &bytes, Meta *out)
+{
+    const QString text = QString::fromLatin1(bytes.constData(), bytes.size());
+    const QStringList lines = text.split(
+        QRegularExpression(QStringLiteral("\\r\\n|\\n|\\r")), Qt::KeepEmptyParts);
+    bool isPmca = false;
+    for (const QString &l : lines) {
+        const QString t = l.trimmed();
+        if (t.isEmpty()) continue;
+        isPmca = (t.compare(QStringLiteral("<<PMCA SPECTRUM>>"),
+                            Qt::CaseInsensitive) == 0);
+        break;
+    }
+    if (!isPmca) return false;
+
+    enum { kHeader, kRoi, kData, kSkip } state = kHeader;
+    for (const QString &line : lines) {
+        const QString t = line.trimmed();
+        if (t.compare(QStringLiteral("<<PMCA SPECTRUM>>"),
+                      Qt::CaseInsensitive) == 0)
+            continue;
+        if (t.startsWith(QStringLiteral("<<"))) {
+            if (t.compare(QStringLiteral("<<ROI>>"), Qt::CaseInsensitive) == 0)
+                state = kRoi;
+            else if (t.compare(QStringLiteral("<<DATA>>"), Qt::CaseInsensitive) == 0)
+                state = kData;
+            else
+                state = kSkip;
+            continue;
+        }
+        if (state == kSkip || t.isEmpty()) continue;
+
+        if (state == kData) {
+            const QStringList p = splitNumbers(t);
+            if (p.isEmpty()) continue;
+            bool ok = false;
+            const double v = p.last().toDouble(&ok);
+            if (ok) out->counts.append(v);
+            continue;
+        }
+        if (state == kRoi) {
+            const QStringList p = splitNumbers(t);
+            if (p.size() >= 2) {
+                bool ok1 = false, ok2 = false;
+                const int lo = p.at(0).toInt(&ok1);
+                const int hi = p.at(1).toInt(&ok2);
+                if (ok1 && ok2 && lo >= 0 && hi >= lo)
+                    out->rois.append(qMakePair(lo, hi));
+            }
+            continue;
+        }
+
+        out->remarks.append(t);
+        const int sep = t.indexOf(QStringLiteral(" - "));
+        if (sep <= 0) continue;
+        const QString key = t.left(sep).trimmed().toUpper();
+        const QString value = t.mid(sep + 3).trimmed();
+        if (key == QStringLiteral("DESCRIPTION")) {
+            out->description = value;
+        } else if (key == QStringLiteral("LIVE_TIME")) {
+            out->liveSeconds = value.toDouble();
+        } else if (key == QStringLiteral("REAL_TIME")) {
+            out->realSeconds = value.toDouble();
+        } else if (key == QStringLiteral("START_TIME")) {
+            QDateTime dt = QDateTime::fromString(
+                value, QStringLiteral("MM/dd/yyyy HH:mm:ss"));
+            if (!dt.isValid())
+                dt = QDateTime::fromString(value,
+                                           QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+            if (dt.isValid()) { out->measuredAt = dt; out->hasMeasuredAt = true; }
+        }
+    }
+    out->hasMeasTime = out->liveSeconds > 0.0 || out->realSeconds > 0.0;
+    return out->counts.size() >= 2;
+}
+
 inline bool readAny(const QString &path, Meta *out, QString *err = nullptr)
 {
     if (!out) return false;
@@ -380,6 +465,8 @@ inline bool readAny(const QString &path, Meta *out, QString *err = nullptr)
     f.close();
 
     if (parseJson(bytes, out)) return true;
+    *out = Meta();
+    if (parsePmca(bytes, out)) return true;
     *out = Meta();
 
     QTextStream ts(bytes);
@@ -397,8 +484,9 @@ inline bool readAny(const QString &path, Meta *out, QString *err = nullptr)
 inline QString openFilter()
 {
     return QStringLiteral(
-        "能谱文件 (*.spe *.Spe *.csv *.txt *.json);;"
-        "标准 SPE (*.spe *.Spe);;CSV (*.csv);;纯文本 (*.txt);;"
+        "能谱文件 (*.spe *.Spe *.mca *.MCA *.csv *.txt *.json);;"
+        "标准 SPE (*.spe *.Spe);;PMCA MCA (*.mca *.MCA);;"
+        "CSV (*.csv);;纯文本 (*.txt);;"
         "JSON (*.json);;所有文件 (*)");
 }
 

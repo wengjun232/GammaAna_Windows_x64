@@ -22,6 +22,8 @@ models 目录内 sp_efficiency.txt 与 activity.txt 分别存放效率曲线与�
 
 模拟谱数据不随源码提供。需要时执行 make simdata，生成到自动创建的 dist/Simdatas 目录，包含 4 张刻度谱与 15 张场景谱，按 10000 Bq 的 241Am 实测谱定标，叠加 pedestal 噪声峰与连续本底，另有纯本底谱、基线模板与生成说明。生成脚本在 algo_src/simdata，默认读取 E:/CZT_test/2026-10-20/Imdetek.Spe 与工作目录下的 data/export/csv，两者需另行提供，路径可用 GAMMASENSE_MEASURED_SPE、GAMMASENSE_CSV_ROOT 与 GAMMASENSE_SIM_OUT 覆盖。这些文件可直接导入，能量轴与采集时间写在谱文件内，无需额外设置。
 
+工具栏读取文件、本底谱选择与能量刻度窗口的谱导入共用同一套读入格式，支持标准 SPE、Amptek PMCA 文本谱、CSV、单列纯文本与 JSON，打开对话框列有 PMCA MCA 筛选项。PMCA 文件以 <<PMCA SPECTRUM>> 开头，程序读取 <<ROI>> 段的起止道址与 <<DATA>> 至 <<END>> 之间的逐道计数，并取头部 LIVE_TIME、REAL_TIME 与 START_TIME 作为采集时长和起始时刻，尾部 DP5 配置段与 DPP 状态段不参与解析。PMCA 文件不携带能量刻度，读入后沿用界面当前标度，执行刻度时仍按本次峰道址与标称能量独立拟合。保存仍按 SPE、CSV、纯文本与 JSON 四种格式写出，不生成 .mca 文件。
+
 五、常见问题
 
 首次运行被 Windows SmartScreen 拦截时，选择更多信息，再选仍要运行。

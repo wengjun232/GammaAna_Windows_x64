@@ -78,7 +78,7 @@ QIcon withGreyDisabledIcon(const QString &path)
     return icon;
 }
 
-// 统一读取 SPE、CSV、TXT、JSON，SPE 段落结构以实测的 GammaSense 文件为准
+// 统一读取 SPE、MCA、CSV、TXT、JSON，SPE 与 MCA 段落结构以实测文件为准
 bool loadSpectrumText(const QString &path, QVector<double> &out)
 {
     spectrum_io::Meta m;
@@ -1647,7 +1647,7 @@ void MainWindow::onReadSpeClicked()
         syncAxisMode();
     }
     else {
-        QMessageBox::warning(this, "错误", "读取 SPE 文件失败");
+        QMessageBox::warning(this, "错误", "读取能谱文件失败");
     }
 }
 
