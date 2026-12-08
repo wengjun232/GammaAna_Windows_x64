@@ -14,6 +14,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineSeries>
@@ -51,6 +52,77 @@ Q_DECLARE_METATYPE(czt::FitResult)
 Q_DECLARE_METATYPE(std::vector<double>)
 
 class QGraphicsItem;
+
+/* 每个窗格持有自己完整的谱数据、图表、拟合结果与选区状态。MainWindow 的
+   分析函数始终作用于当前活动窗格，用户在任一窗格上操作时该窗格自动成为
+   活动窗格，其余窗格的结果保持原样。 */
+struct RoiFitRecord {
+    int x1 = 0, x2 = 0;
+    bool ok = false;
+    double peak = 0.0, sPeak = 0.0;
+    double area = 0.0, sArea = 0.0;
+    double fwhm = 0.0;
+    double resolution = 0.0;
+    double peakKeV = 0.0;
+    QString nuclide;
+    QString error;
+    std::vector<double> x, bkg, peakCurve, total;
+};
+
+struct FitCurveSet {
+    QLineSeries *bkg = nullptr;
+    QLineSeries *peak = nullptr;
+    QLineSeries *total = nullptr;
+};
+
+struct SpectrumPane
+{
+    QWidget *host = nullptr;
+    QWidget *header = nullptr;
+    QLabel *title = nullptr;
+    QPushButton *closeButton = nullptr;
+    bool live = false;
+    ZoomChartView *view = nullptr;
+    QChart *chart = nullptr;
+    QLineSeries *series = nullptr;
+    QLineSeries *bkg = nullptr;
+    QLineSeries *peak = nullptr;
+    QLineSeries *fit = nullptr;
+    QValueAxis *axisX = nullptr;
+    QValueAxis *axisY = nullptr;
+    QList<QGraphicsItem *> yItems;
+    QWidget *thumbnail = nullptr;
+    QLabel *emptyHint = nullptr;
+
+    QVector<double> data;
+    QVector<double> dataLog;
+    QVector<double> originalData;
+    QVector<double> backgroundData;
+    QString backgroundFile;
+    bool hasBackground = false;
+    QDateTime startTime;
+    double seconds = 0.0;
+    QString source;
+
+    QVector<double> markChannels;
+    QStringList markLabels;
+    double peakMarkKeV = -1.0;
+    QString peakMarkLabel;
+    QString nuclideMarkName;
+    QVector<double> nuclideLinesKeV;
+    QList<QGraphicsItem *> markItems;
+
+    std::vector<double> xFit, yFit;
+    QVector<RoiFitRecord> fitRecords;
+    QVector<QPair<int, int> > fitQueue;
+    QPair<int, int> fitCurrent;
+    QVector<FitCurveSet> fitCurveSets;
+    QVector<QLabel *> fitLabels;
+    bool fitting = false;
+    QVector<QPair<int, int> > liveFitRois;
+    QVector<RoiFitRecord> fitRefreshBackup;
+    bool fitSilent = false;
+};
 
 class MainWindow : public QMainWindow
 {
@@ -140,26 +212,18 @@ private:
     void refreshNuclideMarks();
     void rebuildMarkChannels();
     void refreshSpectrumDisplay();
+    SpectrumPane *createSpectrumPane(QWidget *parent);
+    void setupPaneHeader(SpectrumPane *pane);
+    void loadPane(SpectrumPane *pane, const QVector<double> &data,
+                  const QDateTime &start, double seconds, const QString &source);
+    void closePane(SpectrumPane *pane, bool silent = false);
+    void clearPanes();
+    void relayoutPanes();
+    void setActivePane(SpectrumPane *pane);
+    void refreshPaneVisuals(SpectrumPane *pane);
+    SpectrumPane &cur() const { return *m_panes.at(m_activePane); }
     void resetBackgroundBaseline();
 
-    // 多个感兴趣区域逐个拟合，每个区域单独保存曲线、峰信息与核素名
-    struct RoiFitRecord {
-        int x1 = 0, x2 = 0;
-        bool ok = false;
-        double peak = 0.0, sPeak = 0.0;
-        double area = 0.0, sArea = 0.0;
-        double fwhm = 0.0;
-        double resolution = 0.0;
-        double peakKeV = 0.0;
-        QString nuclide;
-        QString error;
-        std::vector<double> x, bkg, peakCurve, total;
-    };
-    struct FitCurveSet {
-        QLineSeries *bkg = nullptr;
-        QLineSeries *peak = nullptr;
-        QLineSeries *total = nullptr;
-    };
     QVector<QPair<int, int> > collectFitRois() const;
     void startRoiFitBatch(const QVector<QPair<int, int> > &rois,
                           bool silent = false);
@@ -193,25 +257,17 @@ private:
     QByteArray m_buffer;
     bool m_isCollecting;
     int m_maxChannel = 8192;
-    QVector<double> m_data;
-    QVector<double> m_dataLog;
-
-    QChart *m_chart;
-    ZoomChartView *chartView;
-    QLineSeries *m_series;
-    QLineSeries *bkgSeries;   // 图例占位，实际拟合曲线按区域动态创建
-    QLineSeries *peakSeries;
-    QLineSeries *fitSeries;
-    QValueAxis *m_axisX = nullptr;
-    QValueAxis *m_axisY = nullptr;
-    QList<QGraphicsItem *> m_yAxisItems;
     bool isLinear = true;
     bool m_yRateMode = false;
     bool m_energyAxis = false;
-    QWidget *m_thumbnail = nullptr;
-    QLabel *m_emptyHint = nullptr;
 
     QSplitter *m_mainSplitter = nullptr;
+    QWidget *m_paneHost = nullptr;
+    QGridLayout *m_paneGrid = nullptr;
+    QVector<SpectrumPane *> m_panes;
+    int m_activePane = 0;
+    SpectrumPane *m_fitTargetPane = nullptr;
+    SpectrumPane *m_livePane = nullptr;
     QScrollArea *m_analysisScroll = nullptr;
     QComboBox *m_scaleCombo = nullptr;
     QComboBox *m_yUnitCombo = nullptr;
@@ -233,18 +289,7 @@ private:
     MdsSettingPage *m_mdsSettingPage;
     AnalysisPage *m_analysisPage;
 
-    QVector<double> m_markChannels;
-    QStringList m_markLabels;
-    double m_peakMarkKeV = -1.0;   // 选中的解谱峰位，以能量保存
-    QString m_peakMarkLabel;
-    QString m_nuclideMarkName;      // 选中的识别核素，以线表能量保存
-    QVector<double> m_nuclideLinesKeV;
-    QList<QGraphicsItem *> m_markItems;
-
-    QDateTime m_acqStart;
     QElapsedTimer m_acqTimer;
-    double m_acqSeconds = 0.0;
-    QString m_acqSource;
 
     // 自动停止条件。两种条件可同时启用，任一达到即停止
     bool m_stopByReal = false;
@@ -254,11 +299,6 @@ private:
     double m_deadTimeUs = 0.0;   // 每事件死时间，0 表示活时间等同实时间
     QString m_autoStopReason;
 
-    // 本底扣除前的原始谱，保证重复扣除不会累积
-    QVector<double> m_originalData;
-    QVector<double> m_backgroundData;
-    QString m_backgroundFile;
-    bool m_hasBackground = false;
     QDialog *m_statDialog = nullptr;
 
     // 顶部功能区控件
@@ -283,21 +323,8 @@ private:
     bool readSpe(const QString& path, QVector<double>& counts);
     bool writeSpe(const std::string& path, const QVector<double>& counts);
 
-    std::vector<double> xFit, yFit;
-    QVector<RoiFitRecord> m_fitRecords;
-    QVector<QPair<int, int> > m_fitQueue;
-    QPair<int, int> m_fitCurrent;
-    QVector<FitCurveSet> m_fitCurveSets;
     QThread *m_fitThread;
     FitWorker *m_fitWorker;
-    // 每个感兴趣区域一张结果卡片，贴在该区域旁边
-    QVector<QLabel *> m_fitLabels;
-    bool isFitting = false;
-
-    // 采集期间按最近一次拟合的区域逐帧静默重算，整批完成后一次替换显示
-    QVector<QPair<int, int> > m_liveFitRois;
-    QVector<RoiFitRecord> m_fitRefreshBackup;
-    bool m_fitSilent = false;
     bool m_liveFitEnabled = true;
     QAction *m_liveFitAction = nullptr;
 };

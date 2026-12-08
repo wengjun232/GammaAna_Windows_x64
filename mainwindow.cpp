@@ -247,6 +247,9 @@ private:
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), m_isCollecting(false)
 {
+    SpectrumPane *p0 = new SpectrumPane();
+    m_panes.append(p0);
+    m_activePane = 0;
     this->resize(1360, 820);
     this->setWindowTitle(QStringLiteral("GammaSense"));
 
@@ -254,10 +257,10 @@ MainWindow::MainWindow(QWidget *parent)
     m_engine = new SpectrumEngine();
 
     // 初始化
-    m_data.resize(m_maxChannel);
-    m_data.fill(0);
-    m_dataLog.resize(m_maxChannel);
-    m_dataLog.fill(0);
+    cur().data.resize(m_maxChannel);
+    cur().data.fill(0);
+    cur().dataLog.resize(m_maxChannel);
+    cur().dataLog.fill(0);
 
     m_serialPort = new QSerialPort(this);
     m_protocolHelper = new ProtocolHelper(this);
@@ -557,42 +560,38 @@ MainWindow::MainWindow(QWidget *parent)
     interfaceLayout->addWidget(m_acqBar);
     mainLayout->addWidget(m_mainSplitter, 1);
 
-//    QVBoxLayout *leftPanel = new QVBoxLayout();
-//    QLabel *mes = new QLabel();
-//    mes->setText("left");
-    // 左侧图表
-    m_chart = new QChart();
+    cur().chart = new QChart();
     // 图例始终隐藏。它一旦显隐就会改变 plotArea，拟合前后绘图网格尺寸
     // 变化会带动缩略图、选区标记与结果卡片一起跳动；曲线配色说明改由
     // 窗口底部状态栏常驻显示。
-    m_chart->legend()->hide();
+    cur().chart->legend()->hide();
     // 纵轴刻度与竖排轴标题都自绘，左侧留出刻度文字、标题与两者间距
-    m_chart->setMargins(QMargins(100, 0, 0, 0));
+    cur().chart->setMargins(QMargins(100, 0, 0, 0));
 
-    m_series = new QLineSeries();
-    fitSeries  = new QLineSeries();
-    bkgSeries  = new QLineSeries();
-    peakSeries  = new QLineSeries();
+    cur().series = new QLineSeries();
+    cur().fit  = new QLineSeries();
+    cur().bkg  = new QLineSeries();
+    cur().peak  = new QLineSeries();
 
     QPen dataPen(Qt::black, 3);
-    m_series->setPen(dataPen);
-    bkgSeries->setPen(fitBkgPen());
-    peakSeries->setPen(fitPeakPen());
-    fitSeries->setPen(fitTotalPen());
+    cur().series->setPen(dataPen);
+    cur().bkg->setPen(fitBkgPen());
+    cur().peak->setPen(fitPeakPen());
+    cur().fit->setPen(fitTotalPen());
 
-    m_chart->addSeries(m_series);
-    m_chart->addSeries(bkgSeries);
-    m_chart->addSeries(peakSeries);
-    m_chart->addSeries(fitSeries);
+    cur().chart->addSeries(cur().series);
+    cur().chart->addSeries(cur().bkg);
+    cur().chart->addSeries(cur().peak);
+    cur().chart->addSeries(cur().fit);
 
     QValueAxis *axisX = new QValueAxis();
     axisX->setTitleText("道址");
     axisX->setRange(0, m_maxChannel);
-    m_chart->addAxis(axisX, Qt::AlignBottom);
-    m_series->attachAxis(axisX);
-    bkgSeries->attachAxis(axisX);
-    peakSeries->attachAxis(axisX);
-    fitSeries->attachAxis(axisX);
+    cur().chart->addAxis(axisX, Qt::AlignBottom);
+    cur().series->attachAxis(axisX);
+    cur().bkg->attachAxis(axisX);
+    cur().peak->attachAxis(axisX);
+    cur().fit->attachAxis(axisX);
 
     QValueAxis *axisY = new QValueAxis();
     // 刻度与竖排标题都由 updateYAxisLabels 自绘。若交给 Qt 自动排布标题，
@@ -602,11 +601,11 @@ MainWindow::MainWindow(QWidget *parent)
     // 内置标签已隐藏，把格式固定为等宽短文本，Qt 计算纵轴占用宽度时
     // 便不随量程数值位数变化，切换坐标与单位时绘图区左边缘保持不动。
     axisY->setLabelFormat(QStringLiteral("0"));
-    m_chart->addAxis(axisY, Qt::AlignLeft);
-    m_series->attachAxis(axisY);
-    bkgSeries->attachAxis(axisY);
-    peakSeries->attachAxis(axisY);
-    fitSeries->attachAxis(axisY);
+    cur().chart->addAxis(axisY, Qt::AlignLeft);
+    cur().series->attachAxis(axisY);
+    cur().bkg->attachAxis(axisY);
+    cur().peak->attachAxis(axisY);
+    cur().fit->attachAxis(axisY);
 
     // 大屏最大化时坐标轴文字与工具栏、表格保持同一字号量级。
     // 刻度 10 pt、轴标题 11 pt，自绘的纵轴刻度与标题取同一组字体。
@@ -620,36 +619,45 @@ MainWindow::MainWindow(QWidget *parent)
     axisX->setTitleFont(axisTitleFont);
     axisY->setTitleFont(axisTitleFont);
 
-    m_series->setName("data");
-    bkgSeries->setName("bkg");
-    peakSeries->setName("peak");
-    fitSeries->setName("fit");
+    cur().series->setName("data");
+    cur().bkg->setName("bkg");
+    cur().peak->setName("peak");
+    cur().fit->setName("fit");
 
-    chartView = new ZoomChartView(m_chart, upper);
-    chartView->saveInitialRange();
-    chartView->setHoverSeries(m_series);
+    cur().view = new ZoomChartView(cur().chart, upper);
+    cur().view->saveInitialRange();
+    cur().view->setHoverSeries(cur().series);
 
-    connect(chartView, &ZoomChartView::lastSelectedX,
-            this, &MainWindow::onRoiSelected);
-    connect(chartView, &ZoomChartView::fitRequested,
-            this, &MainWindow::onFitRequested);
-    connect(chartView, &ZoomChartView::statisticsRequested,
-            this, &MainWindow::onStatisticsRequested);
-    connect(chartView, &ZoomChartView::backgroundRequested,
-            this, &MainWindow::onBackgroundRequested);
-    connect(chartView, &ZoomChartView::roiInfo,
+    p0->view = cur().view;
+    connect(cur().view, &ZoomChartView::lastSelectedX, this,
+            [this, p0](int x1, int x2) {
+                setActivePane(p0); onRoiSelected(x1, x2);
+            });
+    connect(cur().view, &ZoomChartView::fitRequested, this,
+            [this, p0](int x1, int x2) {
+                setActivePane(p0); onFitRequested(x1, x2);
+            });
+    connect(cur().view, &ZoomChartView::statisticsRequested, this,
+            [this, p0](int x1, int x2) {
+                setActivePane(p0); onStatisticsRequested(x1, x2);
+            });
+    connect(cur().view, &ZoomChartView::backgroundRequested, this,
+            [this, p0]() {
+                setActivePane(p0); onBackgroundRequested();
+            });
+    connect(cur().view, &ZoomChartView::roiInfo,
             this, [this](const QString &text) {
                 statusBar()->showMessage(text, 4000);
             });
-    connect(resetAct, &QAction::triggered,
-            chartView, &ZoomChartView::resetView);
+    connect(resetAct, &QAction::triggered, this,
+            [this]() { cur().view->resetView(); });
 
     // 全能谱显示同时提供 F11 快捷键与视图菜单入口
     QAction *fullSpectrumAct = new QAction(QStringLiteral("全能谱显示"), this);
     fullSpectrumAct->setShortcut(QKeySequence(Qt::Key_F11));
     fullSpectrumAct->setShortcutContext(Qt::WindowShortcut);
-    connect(fullSpectrumAct, &QAction::triggered,
-            chartView, &ZoomChartView::resetView);
+    connect(fullSpectrumAct, &QAction::triggered, this,
+            [this]() { cur().view->resetView(); });
     addAction(fullSpectrumAct);
     viewMenu->addAction(fullSpectrumAct);
     viewMenu->addSeparator();
@@ -670,8 +678,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_mainToolBar->addWidget(axisBtn);
     connect(m_energyAxisAction, &QAction::toggled,
             this, &MainWindow::onEnergyAxisToggled);
-    m_axisX = axisX;
-    m_axisY = axisY;
+    cur().axisX = axisX;
+    cur().axisY = axisY;
     connect(axisY, &QValueAxis::rangeChanged, this,
             [this](qreal, qreal) { updateYAxisLabels(); });
     connect(axisX, &QValueAxis::rangeChanged, this, [this](qreal, qreal) {
@@ -680,7 +688,7 @@ MainWindow::MainWindow(QWidget *parent)
         updateFitResultPanel();
     });
     // 图例显隐与窗口缩放会改变绘图网格，核素标注线须随之重算
-    connect(m_chart, &QChart::plotAreaChanged, this,
+    connect(cur().chart, &QChart::plotAreaChanged, this,
             [this](const QRectF &) {
                 refreshNuclideMarks();
                 positionThumbnail();
@@ -696,10 +704,22 @@ MainWindow::MainWindow(QWidget *parent)
 //        "  padding: 6px;"                               // 内边距：防止文字贴边
 //        "}"
 //    );
-//    leftPanel->addWidget(chartView);
+//    leftPanel->addWidget(cur().view);
 //    leftPanel->addWidget(mes);
 //    interfaceLayout->addLayout(leftPanel, 5);
-    interfaceLayout->addWidget(chartView, 1);
+    m_paneHost = new QWidget();
+    m_paneGrid = new QGridLayout(m_paneHost);
+    m_paneGrid->setContentsMargins(0, 0, 0, 0);
+    m_paneGrid->setSpacing(2);
+    p0->host = new QWidget(m_paneHost);
+    setupPaneHeader(p0);
+    QVBoxLayout *p0Layout = new QVBoxLayout(p0->host);
+    p0Layout->setContentsMargins(0, 0, 0, 0);
+    p0Layout->setSpacing(0);
+    p0Layout->addWidget(p0->header);
+    p0Layout->addWidget(cur().view, 1);
+    relayoutPanes();
+    interfaceLayout->addWidget(m_paneHost, 1);
 
     // 右侧四分之一宽为可滚动的分析栏，分析页只读当前能谱数组
     m_analysisScroll = new QScrollArea(m_mainSplitter);
@@ -716,7 +736,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_mainSplitter->setStretchFactor(1, 1);
     m_mainSplitter->setSizes(QList<int>() << width() * 3 / 4 << width() / 4);
     m_analysisPage->setSpectrumProvider(
-        [this]() -> QVector<double> { return m_data; });
+        [this]() -> QVector<double> { return cur().data; });
     m_analysisPage->setAcquisitionInfo(
         [this]() -> SpectrumAcqInfo { return acquisitionInfo(); });
     connect(m_analysisPage, &AnalysisPage::peakMarkRequested,
@@ -737,7 +757,7 @@ MainWindow::MainWindow(QWidget *parent)
     // 能量刻度独立窗口，与解谱共用 m_engine，刻度结果立即作用到识别流程
     m_calDialog = new CalibrationDialog(m_engine, this);
     m_calDialog->setSpectrumProvider(
-        [this]() -> QVector<double> { return m_data; });
+        [this]() -> QVector<double> { return cur().data; });
     connect(m_calDialog, &CalibrationDialog::statusMessage,
             this, [this](const QString &text) {
                 statusBar()->showMessage(text, 5000);
@@ -828,22 +848,22 @@ MainWindow::MainWindow(QWidget *parent)
 
     // 拟合结果按区域拆成小卡片，贴在各自感兴趣区域旁边，不占用右上角
     // 右上角全谱缩略图不随视图切换隐藏，始终用对数计数显示整张能谱
-    m_emptyHint = new QLabel(
+    cur().emptyHint = new QLabel(
         QStringLiteral("当前未载入能谱\n读取能谱文件，或连接串口开始采集"),
-        chartView->viewport());
-    m_emptyHint->setObjectName(QStringLiteral("emptySpectrumHint"));
-    m_emptyHint->setAlignment(Qt::AlignCenter);
-    m_emptyHint->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    m_emptyHint->setStyleSheet(
+        cur().view->viewport());
+    cur().emptyHint->setObjectName(QStringLiteral("emptySpectrumHint"));
+    cur().emptyHint->setAlignment(Qt::AlignCenter);
+    cur().emptyHint->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    cur().emptyHint->setStyleSheet(
         QStringLiteral("color: #7c8794; font-size: 15px; background: transparent;"));
-    m_emptyHint->setWordWrap(true);
+    cur().emptyHint->setWordWrap(true);
 
-    m_thumbnail = new SpectrumThumbnail(chartView->viewport());
-    m_thumbnail->show();
+    cur().thumbnail = new SpectrumThumbnail(cur().view->viewport());
+    cur().thumbnail->show();
     positionThumbnail();
     updateEmptyHint();
 
-    chartView->viewport()->installEventFilter(this);
+    cur().view->viewport()->installEventFilter(this);
 
     m_acqClock = new QTimer(this);
     // 实时采集时事例率的分母每秒变化，刻度标签要跟着刷新
@@ -1278,6 +1298,13 @@ void MainWindow::sendReadVoltageCoefficient()
 
 void MainWindow::handleSpectrumData(const QByteArray &data)
 {
+    // 采集谱始终写入专用实时窗格，用户在其他窗格上操作时不会被覆盖
+    if (!m_livePane) return;
+    SpectrumPane *target = m_livePane;
+    const int savedPane = m_activePane;
+    const int targetIndex = m_panes.indexOf(target);
+    if (targetIndex >= 0) m_activePane = targetIndex;
+
     // 完整谱帧已返回，解除本次请求的等待状态
     m_spectrumReadPending = false;
     m_spectrumReadElapsed.invalidate();
@@ -1288,10 +1315,10 @@ void MainWindow::handleSpectrumData(const QByteArray &data)
     // 能谱数据：每4字节表示一个通道（大端模式）
     // 数据长度应该是 4 * 通道数
     // 缓冲区长度始终与当前道数一致，分析页按长度读取本次收到的谱。
-    m_data.resize(m_maxChannel);
-    m_dataLog.resize(m_maxChannel);
-    m_data.fill(0);
-    m_dataLog.fill(0);
+    cur().data.resize(m_maxChannel);
+    cur().dataLog.resize(m_maxChannel);
+    cur().data.fill(0);
+    cur().dataLog.fill(0);
     int channelCount = data.size() / 4;
     qDebug() << "Spectrum data received:" << channelCount << "channels";
 
@@ -1301,34 +1328,35 @@ void MainWindow::handleSpectrumData(const QByteArray &data)
                         (static_cast<quint32>(static_cast<quint8>(data[i * 4 + 2])) << 8) |
                         (static_cast<quint32>(static_cast<quint8>(data[i * 4 + 3])));
         if (i < m_maxChannel) {
-            m_data[i] = (double)count;
-            m_dataLog[i] = count > 0 ? std::log10((double)count) : 0.0;
+            cur().data[i] = (double)count;
+            cur().dataLog[i] = count > 0 ? std::log10((double)count) : 0.0;
         }
     }
 
     // 更新图表
-//    m_series->clear();
-//    for (int i = 0; i < m_data.size(); ++i) {
-//        if (m_data[i] > 0) {
-//            m_series->append(i, m_data[i]);
+//    cur().series->clear();
+//    for (int i = 0; i < cur().data.size(); ++i) {
+//        if (cur().data[i] > 0) {
+//            cur().series->append(i, cur().data[i]);
 //        }
 //    }
 
     if (m_isCollecting && m_acqTimer.isValid())
-        m_acqSeconds = m_acqTimer.elapsed() / 1000.0;
+        cur().seconds = m_acqTimer.elapsed() / 1000.0;
     m_analysisPage->refreshAcquisition();
 
     QVector<QPointF> points;
-    for (int i = 0; i < m_data.size(); ++i) {
+    for (int i = 0; i < cur().data.size(); ++i) {
         points.append(QPointF(axisXFromChannel(i),
-                              axisYFromCount(m_data.at(i))));
+                              axisYFromCount(cur().data.at(i))));
     }
 
-    chartView->updateData(m_series, points);
+    cur().view->updateData(cur().series, points);
     refreshNuclideMarks();
     updateThumbnail();
     syncYAxisPresentation();
     requestLiveFitRefresh();
+    m_activePane = savedPane;
 }
 
 void MainWindow::handleDeviceInfo(const QByteArray &data)
@@ -1394,12 +1422,39 @@ void MainWindow::handleCommandResponse(quint16 commandId, const QByteArray &data
 
 void MainWindow::onStartClicked()
 {
+    // 设备采集谱占用独立窗格，已打开的文件谱保持原样并列显示
+    if (m_livePane) closePane(m_livePane, true);
+    if (m_panes.size() >= 4) {
+        for (int i = 0; i < m_panes.size(); ++i) {
+            SpectrumPane *pane = m_panes.at(i);
+            if (pane->live) continue;
+            const QString name = pane->title ? pane->title->text() : QStringLiteral("文件能谱");
+            closePane(pane, true);
+            statusBar()->showMessage(
+                QStringLiteral("为设备采集谱腾出窗格，已关闭 %1").arg(name), 5000);
+            break;
+        }
+    }
+
+    SpectrumPane *p = createSpectrumPane(m_paneHost);
+    p->live = true;
+    p->data.resize(m_maxChannel);
+    p->data.fill(0);
+    p->dataLog.resize(m_maxChannel);
+    p->dataLog.fill(0);
+    p->startTime = QDateTime::currentDateTime();
+    p->seconds = 0.0;
+    p->source = QStringLiteral("设备实时采集");
+    p->title->setText(p->source);
+    p->view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
+                         m_engine->keVPerChannel(p->data.size()), p->data.size());
+    m_livePane = p;
+    m_panes.append(p);
+    relayoutPanes();
+    setActivePane(p);
 
     m_isCollecting = true;
-    m_acqStart = QDateTime::currentDateTime();
-    m_acqSeconds = 0.0;
     m_autoStopReason.clear();
-    m_acqSource = QStringLiteral("实时采集");
     m_acqTimer.start();
     m_analysisPage->refreshAcquisition();
     syncYAxisPresentation();
@@ -1425,8 +1480,16 @@ void MainWindow::updateAcquisitionActions()
 void MainWindow::onStopClicked()
 {
     m_isCollecting = false;
-    if (m_acqTimer.isValid())
-        m_acqSeconds = m_acqTimer.elapsed() / 1000.0;
+    if (m_livePane) {
+        if (m_acqTimer.isValid())
+            m_livePane->seconds = m_acqTimer.elapsed() / 1000.0;
+        if (m_livePane->title)
+            m_livePane->title->setText(
+                QStringLiteral("设备采集谱 %1（已停止）")
+                    .arg(m_livePane->startTime.toString(QStringLiteral("HH:mm:ss"))));
+    } else if (m_acqTimer.isValid()) {
+        cur().seconds = m_acqTimer.elapsed() / 1000.0;
+    }
     m_analysisPage->refreshAcquisition();
     syncYAxisPresentation();
     sendStopAcquisition();
@@ -1440,7 +1503,7 @@ double MainWindow::elapsedRealSeconds() const
 {
     if (m_isCollecting && m_acqTimer.isValid())
         return m_acqTimer.elapsed() / 1000.0;
-    return m_acqSeconds;
+    return cur().seconds;
 }
 
 /* 设备协议只回读高压、温度与能谱数据，没有活时间字段。软件按非瘫痪
@@ -1451,8 +1514,9 @@ double MainWindow::elapsedLiveSeconds() const
 {
     const double real = elapsedRealSeconds();
     if (m_deadTimeUs <= 0.0) return real;
+    const QVector<double> &counts = m_livePane ? m_livePane->data : cur().data;
     double totalCounts = 0.0;
-    for (double v : m_data) totalCounts += v;
+    for (double v : counts) totalCounts += v;
     return qMax(0.0, real - totalCounts * m_deadTimeUs * 1.0e-6);
 }
 
@@ -1582,25 +1646,31 @@ void MainWindow::onStopConditionSettings()
 void MainWindow::onClearClicked()
 {
     sendClearSpectrum();
+    const int savedPane = m_activePane;
+    if (m_livePane) {
+        const int idx = m_panes.indexOf(m_livePane);
+        if (idx >= 0) m_activePane = idx;
+    }
     resetBackgroundBaseline();
-    m_data.fill(0);
-    m_dataLog.fill(0);
-    isFitting = false;
-    m_fitQueue.clear();
-    m_fitRecords.clear();
-    m_liveFitRois.clear();
-    m_fitRefreshBackup.clear();
-    m_fitSilent = false;
-    xFit.clear();
-    yFit.clear();
+    cur().data.fill(0);
+    cur().dataLog.fill(0);
+    cur().fitting = false;
+    cur().fitQueue.clear();
+    cur().fitRecords.clear();
+    cur().liveFitRois.clear();
+    cur().fitRefreshBackup.clear();
+    cur().fitSilent = false;
+    cur().xFit.clear();
+    cur().yFit.clear();
     clearFitCurves();
-    m_series->clear();
-    m_chart->update();
+    cur().series->clear();
+    cur().chart->update();
     clearFitResultCards();
     if (m_roiFitAction) m_roiFitAction->setEnabled(true);
     if (m_analysisPage) m_analysisPage->clearAnalysisResults();
     updateThumbnail();
     syncYAxisPresentation();
+    m_activePane = savedPane;
 }
 
 void MainWindow::onSaveClicked()
@@ -1613,49 +1683,386 @@ void MainWindow::onSaveClicked()
     if (QFileInfo(fileName).suffix().isEmpty())
         fileName += spectrum_io::suffixForFilter(selected);
 
-    if (writeSpe(fileName.toStdString(), m_data))
+    if (writeSpe(fileName.toStdString(), cur().data))
         statusBar()->showMessage(
             QStringLiteral("已保存能谱 %1，共 %2 道")
-                .arg(QFileInfo(fileName).fileName()).arg(m_data.size()), 5000);
+                .arg(QFileInfo(fileName).fileName()).arg(cur().data.size()), 5000);
+}
+
+/* 每个窗格的标题栏右侧带关闭按钮，文件谱与设备采集谱共用同一入口。 */
+void MainWindow::setupPaneHeader(SpectrumPane *p)
+{
+    if (!p || !p->host) return;
+    p->header = new QWidget(p->host);
+    p->header->setFixedHeight(24);
+    QHBoxLayout *headerLayout = new QHBoxLayout(p->header);
+    headerLayout->setContentsMargins(4, 1, 2, 1);
+    headerLayout->setSpacing(4);
+
+    p->title = new QLabel(QStringLiteral("当前谱"), p->header);
+    p->title->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+    p->title->setMinimumWidth(0);
+    p->title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    p->title->setStyleSheet(QStringLiteral(
+        "QLabel { background: #eef2f6; color: #46505c; padding: 1px 4px; }"));
+    headerLayout->addWidget(p->title, 1);
+
+    p->closeButton = new QPushButton(QStringLiteral("×"), p->header);
+    p->closeButton->setObjectName(QStringLiteral("closePaneButton"));
+    p->closeButton->setFixedSize(22, 18);
+    p->closeButton->setCursor(Qt::PointingHandCursor);
+    p->closeButton->setToolTip(QStringLiteral("关闭该能谱窗格"));
+    p->closeButton->setStyleSheet(QStringLiteral(
+        "QPushButton#closePaneButton { background: #e3e8ee; color: #46505c;"
+        " border: 1px solid #c8d0da; border-radius: 3px; font-size: 14px; padding: 0px; }"
+        "QPushButton#closePaneButton:hover { background: #f3c9c9; color: #8b1e1e;"
+        " border-color: #d99a9a; }"
+        "QPushButton#closePaneButton:pressed { background: #e7b0b0; }"));
+    connect(p->closeButton, &QPushButton::clicked, this,
+            [this, p]() { closePane(p); });
+    headerLayout->addWidget(p->closeButton, 0, Qt::AlignRight);
+}
+
+/* 新建完整分析窗格。每个窗格持有独立的图表、谱数据、拟合结果与选区状态，
+   在任一窗格上操作时该窗格自动成为活动窗格。 */
+SpectrumPane *MainWindow::createSpectrumPane(QWidget *parent)
+{
+    SpectrumPane *p = new SpectrumPane();
+    p->host = new QWidget(parent ? parent : m_paneHost);
+    setupPaneHeader(p);
+    QVBoxLayout *layout = new QVBoxLayout(p->host);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(p->header);
+
+    p->chart = new QChart();
+    p->chart->legend()->hide();
+    p->chart->setMargins(QMargins(100, 0, 0, 0));
+    p->series = new QLineSeries();
+    p->bkg = new QLineSeries();
+    p->peak = new QLineSeries();
+    p->fit = new QLineSeries();
+    QPen dataPen(Qt::black, 3);
+    p->series->setPen(dataPen);
+    p->bkg->setPen(fitBkgPen());
+    p->peak->setPen(fitPeakPen());
+    p->fit->setPen(fitTotalPen());
+    p->chart->addSeries(p->series);
+    p->chart->addSeries(p->bkg);
+    p->chart->addSeries(p->peak);
+    p->chart->addSeries(p->fit);
+
+    p->axisX = new QValueAxis();
+    p->axisX->setTitleText(QStringLiteral("道址"));
+    p->axisX->setRange(0, m_maxChannel);
+    p->chart->addAxis(p->axisX, Qt::AlignBottom);
+    p->series->attachAxis(p->axisX);
+    p->bkg->attachAxis(p->axisX);
+    p->peak->attachAxis(p->axisX);
+    p->fit->attachAxis(p->axisX);
+    p->axisY = new QValueAxis();
+    p->axisY->setLabelsVisible(false);
+    p->axisY->setGridLineVisible(false);
+    p->axisY->setLabelFormat(QStringLiteral("0"));
+    p->chart->addAxis(p->axisY, Qt::AlignLeft);
+    p->series->attachAxis(p->axisY);
+    p->bkg->attachAxis(p->axisY);
+    p->peak->attachAxis(p->axisY);
+    p->fit->attachAxis(p->axisY);
+
+    QFont labelFont = p->axisX->labelsFont();
+    labelFont.setPointSizeF(10.0);
+    p->axisX->setLabelsFont(labelFont);
+    p->axisY->setLabelsFont(labelFont);
+    QFont titleFont = p->axisX->titleFont();
+    titleFont.setPointSizeF(11.0);
+    titleFont.setBold(true);
+    p->axisX->setTitleFont(titleFont);
+    p->axisY->setTitleFont(titleFont);
+    p->series->setName(QStringLiteral("data"));
+    p->bkg->setName(QStringLiteral("bkg"));
+    p->peak->setName(QStringLiteral("peak"));
+    p->fit->setName(QStringLiteral("fit"));
+
+    p->view = new ZoomChartView(p->chart, p->host);
+    p->view->saveInitialRange();
+    p->view->setHoverSeries(p->series);
+    layout->addWidget(p->view, 1);
+
+    connect(p->view, &ZoomChartView::lastSelectedX, this,
+            [this, p](int x1, int x2) { setActivePane(p); onRoiSelected(x1, x2); });
+    connect(p->view, &ZoomChartView::fitRequested, this,
+            [this, p](int x1, int x2) { setActivePane(p); onFitRequested(x1, x2); });
+    connect(p->view, &ZoomChartView::statisticsRequested, this,
+            [this, p](int x1, int x2) { setActivePane(p); onStatisticsRequested(x1, x2); });
+    connect(p->view, &ZoomChartView::backgroundRequested, this,
+            [this, p]() { setActivePane(p); onBackgroundRequested(); });
+    connect(p->view, &ZoomChartView::roiInfo, this,
+            [this](const QString &text) { statusBar()->showMessage(text, 4000); });
+    connect(p->axisY, &QValueAxis::rangeChanged, this,
+            [this, p](qreal, qreal) { refreshPaneVisuals(p); });
+    connect(p->axisX, &QValueAxis::rangeChanged, this,
+            [this, p](qreal, qreal) { refreshPaneVisuals(p); });
+    connect(p->chart, &QChart::plotAreaChanged, this,
+            [this, p](const QRectF &) { refreshPaneVisuals(p); });
+    p->view->viewport()->installEventFilter(this);
+
+    p->thumbnail = new SpectrumThumbnail(p->view->viewport());
+    p->emptyHint = new QLabel(p->view->viewport());
+    p->emptyHint->setAlignment(Qt::AlignCenter);
+    p->emptyHint->setStyleSheet(QStringLiteral(
+        "QLabel { color: #8b939c; font-size: 14px; background: transparent; }"));
+    p->emptyHint->setText(QStringLiteral("读取能谱文件或开始采集后显示谱图"));
+    p->emptyHint->hide();
+    return p;
+}
+
+void MainWindow::loadPane(SpectrumPane *p, const QVector<double> &data,
+                          const QDateTime &start, double seconds,
+                          const QString &source)
+{
+    const int saved = m_activePane;
+    const int idx = m_panes.indexOf(p);
+    if (idx >= 0) m_activePane = idx;
+
+    p->data = data;
+    p->dataLog.resize(data.size());
+    p->dataLog.fill(0.0);
+    p->originalData.clear();
+    p->backgroundData.clear();
+    p->backgroundFile.clear();
+    p->hasBackground = false;
+    p->startTime = start;
+    p->seconds = seconds;
+    p->source = source;
+    p->fitRecords.clear();
+    p->fitQueue.clear();
+    p->fitCurrent = QPair<int, int>();
+    p->fitting = false;
+    p->liveFitRois.clear();
+    p->fitRefreshBackup.clear();
+    p->fitSilent = false;
+    p->xFit.clear();
+    p->yFit.clear();
+    p->markChannels.clear();
+    p->markLabels.clear();
+    p->peakMarkKeV = -1.0;
+    p->peakMarkLabel.clear();
+    p->nuclideMarkName.clear();
+    p->nuclideLinesKeV.clear();
+    if (p->title) p->title->setText(source);
+    if (p->view) p->view->clearAllRois();
+    clearFitCurves();
+    clearFitResultCards();
+    refreshSpectrumDisplay();
+    rebuildFitCurves();
+    refreshNuclideMarks();
+    updateEmptyHint();
+    m_activePane = saved;
+}
+
+/* 关闭单个窗格。关闭正在采集的实时窗格时先停止采集，避免后续谱帧没有写入目标；
+   关闭最后一个窗格后补一个空窗格，保证活动窗格与右侧分析栏始终有对象可取。 */
+void MainWindow::closePane(SpectrumPane *pane, bool silent)
+{
+    if (!pane) return;
+    const int idx = m_panes.indexOf(pane);
+    if (idx < 0) return;
+    const QString name = pane->title ? pane->title->text() : QStringLiteral("能谱窗格");
+
+    if (pane->live && m_isCollecting) onStopClicked();
+    if (pane == m_fitTargetPane) m_fitTargetPane = nullptr;
+    pane->fitting = false;
+    pane->fitQueue.clear();
+    if (pane->view) pane->view->viewport()->removeEventFilter(this);
+
+    m_panes.removeAt(idx);
+    if (m_paneGrid) m_paneGrid->removeWidget(pane->host);
+    pane->host->hide();
+    pane->host->deleteLater();
+    if (pane == m_livePane) m_livePane = nullptr;
+
+    if (m_panes.isEmpty()) {
+        SpectrumPane *empty = createSpectrumPane(m_paneHost);
+        empty->data.resize(m_maxChannel);
+        empty->data.fill(0);
+        empty->dataLog.resize(m_maxChannel);
+        empty->dataLog.fill(0);
+        m_panes.append(empty);
+    }
+    relayoutPanes();
+    setActivePane(m_panes.at(qMin(idx, m_panes.size() - 1)));
+    refreshPaneVisuals(&cur());
+    if (m_analysisPage) m_analysisPage->refreshAcquisition();
+    if (!silent)
+        statusBar()->showMessage(QStringLiteral("已关闭 %1").arg(name), 4000);
+}
+
+void MainWindow::clearPanes()
+{
+    for (SpectrumPane *p : m_panes) {
+        if (!p) continue;
+        if (p->view) p->view->viewport()->removeEventFilter(this);
+        if (p->host) {
+            if (m_paneGrid) m_paneGrid->removeWidget(p->host);
+            p->host->deleteLater();
+        }
+    }
+    m_panes.clear();
+    m_activePane = 0;
+    m_fitTargetPane = nullptr;
+    m_livePane = nullptr;
+}
+
+void MainWindow::relayoutPanes()
+{
+    if (!m_paneGrid) return;
+    while (m_paneGrid->count() > 0) {
+        QLayoutItem *item = m_paneGrid->takeAt(0);
+        if (item->widget()) item->widget()->hide();
+        delete item;
+    }
+    const int total = m_panes.size();
+    if (total <= 0) return;
+    if (total == 1) {
+        m_paneGrid->addWidget(m_panes.at(0)->host, 0, 0, 1, 1);
+        m_panes.at(0)->host->show();
+        m_paneGrid->setRowStretch(0, 1);
+        m_paneGrid->setRowStretch(1, 0);
+        m_paneGrid->setColumnStretch(0, 1);
+        m_paneGrid->setColumnStretch(1, 0);
+        return;
+    }
+    // 两个窗格上下等分，三个及以上保持二乘二
+    if (total == 2) {
+        m_paneGrid->addWidget(m_panes.at(0)->host, 0, 0);
+        m_paneGrid->addWidget(m_panes.at(1)->host, 1, 0);
+    } else {
+        m_paneGrid->addWidget(m_panes.at(0)->host, 0, 0);
+        m_paneGrid->addWidget(m_panes.at(1)->host, 0, 1);
+        m_paneGrid->addWidget(m_panes.at(2)->host, 1, 0);
+        if (total == 4)
+            m_paneGrid->addWidget(m_panes.at(3)->host, 1, 1);
+    }
+    for (SpectrumPane *p : m_panes)
+        if (p->host) p->host->show();
+    m_paneGrid->setRowStretch(0, 1);
+    m_paneGrid->setRowStretch(1, 1);
+    m_paneGrid->setColumnStretch(0, 1);
+    m_paneGrid->setColumnStretch(1, total >= 3 ? 1 : 0);
+}
+
+void MainWindow::setActivePane(SpectrumPane *pane)
+{
+    if (!pane) return;
+    const int idx = m_panes.indexOf(pane);
+    if (idx < 0) return;
+    m_activePane = idx;
+    updateAcquisitionBar();
+    if (m_analysisPage) m_analysisPage->refreshAcquisition();
+    for (SpectrumPane *p : m_panes) {
+        if (!p->title) continue;
+        if (p == pane)
+            p->title->setStyleSheet(QStringLiteral(
+                "QLabel { background: #dce8f5; color: #1f4e79; padding: 2px 4px; font-weight: bold; }"));
+        else
+            p->title->setStyleSheet(QStringLiteral(
+                "QLabel { background: #eef2f6; color: #46505c; padding: 2px 4px; }"));
+    }
+}
+
+void MainWindow::refreshPaneVisuals(SpectrumPane *pane)
+{
+    const int idx = m_panes.indexOf(pane);
+    if (idx < 0) return;
+    const int saved = m_activePane;
+    m_activePane = idx;
+    if (pane->view)
+        pane->view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
+                                m_engine->keVPerChannel(pane->data.size()),
+                                pane->data.size());
+    refreshSpectrumDisplay();
+    rebuildFitCurves();
+    updateYAxisLabels();
+    positionThumbnail();
+    updateEmptyHint();
+    refreshNuclideMarks();
+    if (saved == idx) updateFitResultPanel();
+    m_activePane = saved;
 }
 
 void MainWindow::onReadSpeClicked()
 {
-    QString fileName = QFileDialog::getOpenFileName(
+    struct LoadedSpectrum {
+        QVector<double> data;
+        QDateTime start;
+        double seconds = 0.0;
+        QString source;
+    };
+    const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("打开能谱数据"), QString(),
         spectrum_io::openFilter());
+    if (files.isEmpty()) return;
 
-    if (fileName.isEmpty())
-        return;
-
-    m_data.clear();
-    m_dataLog.clear();
-    m_data.resize(m_maxChannel);
-    m_dataLog.resize(m_maxChannel);
-    if (readSpe(fileName, m_data)) {
-        resetBackgroundBaseline();
-        if (m_analysisPage) m_analysisPage->clearAnalysisResults();
-        m_fitRecords.clear();
-        m_fitQueue.clear();
-        isFitting = false;
-        m_liveFitRois.clear();
-        m_fitRefreshBackup.clear();
-        m_fitSilent = false;
-        clearFitCurves();
-        clearFitResultCards();
-        if (m_roiFitAction) m_roiFitAction->setEnabled(true);
-        syncAxisMode();
+    QVector<LoadedSpectrum> loaded;
+    QStringList failed;
+    for (const QString &path : files) {
+        LoadedSpectrum item;
+        item.source = QFileInfo(path).fileName();
+        if (readSpe(path, item.data) && item.data.size() >= 2) {
+            item.start = cur().startTime;
+            item.seconds = cur().seconds;
+            loaded.append(item);
+        } else {
+            failed.append(item.source);
+        }
     }
-    else {
+    if (loaded.isEmpty()) {
         QMessageBox::warning(this, "错误", "读取能谱文件失败");
+        return;
     }
+
+    // 设备采集谱保留，文件窗格复用后关闭多余的，避免打开文件时丢掉采集谱
+    SpectrumPane *reuse = nullptr;
+    for (int i = m_panes.size() - 1; i >= 0; --i) {
+        SpectrumPane *pane = m_panes.at(i);
+        if (pane->live) continue;
+        if (!reuse) { reuse = pane; continue; }
+        closePane(pane, true);
+    }
+    const int limit = m_livePane ? 3 : 4;
+    for (int i = 0; i < loaded.size() && i < limit; ++i) {
+        SpectrumPane *p = (i == 0 && reuse) ? reuse : createSpectrumPane(m_paneHost);
+        loadPane(p, loaded.at(i).data, loaded.at(i).start,
+                 loaded.at(i).seconds, loaded.at(i).source);
+        if (m_panes.indexOf(p) < 0) m_panes.append(p);
+    }
+    relayoutPanes();
+    m_activePane = 0;
+    SpectrumPane *firstFile = nullptr;
+    for (SpectrumPane *pane : m_panes) {
+        if (!pane->live) { firstFile = pane; break; }
+    }
+    setActivePane(firstFile ? firstFile : m_panes.first());
+    syncAxisMode();
+    for (SpectrumPane *p : m_panes)
+        refreshPaneVisuals(p);
+    const int opened = qMin(loaded.size(), limit);
+    if (!failed.isEmpty())
+        statusBar()->showMessage(
+            QStringLiteral("有 %1 个文件读取失败，已打开其余 %2 张谱")
+                .arg(failed.size()).arg(opened), 6000);
+    else
+        statusBar()->showMessage(
+            QStringLiteral("已打开 %1 张谱，各窗格可独立拟合与识别")
+                .arg(opened), 6000);
 }
 
 QVector<QPair<int, int> > MainWindow::collectFitRois() const
 {
     // 已标记的多个区域全部纳入，拖框选区若未被某个标记覆盖则追加一个
-    QVector<QPair<int, int> > rois = chartView->markedRois();
-    const QPair<int, int> selected = chartView->selectedRoi();
+    QVector<QPair<int, int> > rois = cur().view->markedRois();
+    const QPair<int, int> selected = cur().view->selectedRoi();
     if (selected.first >= 0 && selected.second > selected.first) {
         bool covered = false;
         for (const QPair<int, int> &r : rois) {
@@ -1685,35 +2092,36 @@ void MainWindow::onRoiFitClicked()
     startRoiFitBatch(rois);
 }
 
-/* 采集过程中每帧谱数据都会替换 m_data。拟合曲线与结果卡片若停留在首次
+/* 采集过程中每帧谱数据都会替换 cur().data。拟合曲线与结果卡片若停留在首次
    拟合的数值，峰高与净面积就不再随计数增长。这里按最近一次手动拟合的
    区域重跑一批，结果整批到齐后统一替换显示。 */
 void MainWindow::requestLiveFitRefresh()
 {
     if (!m_liveFitEnabled || !m_isCollecting) return;
-    if (isFitting || m_liveFitRois.isEmpty()) return;
+    if (cur().fitting || cur().liveFitRois.isEmpty()) return;
 
     // 采集刚开始时所选区域可能还没有计数，避免把已有结果换成失败记录
     bool hasSignal = false;
-    for (const QPair<int, int> &r : m_liveFitRois) {
-        const int last = qMin(r.second, m_data.size() - 1);
+    for (const QPair<int, int> &r : cur().liveFitRois) {
+        const int last = qMin(r.second, cur().data.size() - 1);
         for (int i = qMax(0, r.first); i <= last && !hasSignal; ++i) {
-            if (m_data.at(i) > 0.0) hasSignal = true;
+            if (cur().data.at(i) > 0.0) hasSignal = true;
         }
         if (hasSignal) break;
     }
     if (!hasSignal) return;
 
-    startRoiFitBatch(m_liveFitRois, true);
+    startRoiFitBatch(cur().liveFitRois, true);
 }
 
 void MainWindow::startRoiFitBatch(const QVector<QPair<int, int> > &rois,
                                   bool silent)
 {
-    if (isFitting) return;
+    if (cur().fitting) return;
+    m_fitTargetPane = &cur();
     QVector<QPair<int, int> > valid;
     for (const QPair<int, int> &r : rois) {
-        const int last = qMin(r.second, m_data.size() - 1);
+        const int last = qMin(r.second, cur().data.size() - 1);
         if (r.first >= 0 && last - r.first + 1 >= 8) valid.append(r);
     }
     if (valid.isEmpty()) {
@@ -1723,12 +2131,12 @@ void MainWindow::startRoiFitBatch(const QVector<QPair<int, int> > &rois,
         return;
     }
 
-    m_fitSilent = silent;
+    cur().fitSilent = silent;
     if (silent) {
         // 静默重算期间保留原有曲线与卡片，等整批结果到齐后一次替换
-        m_fitRefreshBackup = m_fitRecords;
+        cur().fitRefreshBackup = cur().fitRecords;
     } else {
-        m_liveFitRois = valid;
+        cur().liveFitRois = valid;
         clearFitCurves();
         clearFitResultCards();
         if (m_roiFitAction) m_roiFitAction->setEnabled(false);
@@ -1736,32 +2144,33 @@ void MainWindow::startRoiFitBatch(const QVector<QPair<int, int> > &rois,
             QStringLiteral("开始逐个拟合 %1 个感兴趣区域").arg(valid.size()), 4000);
     }
 
-    m_fitRecords.clear();
-    m_fitQueue = valid;
-    isFitting = true;
+    cur().fitRecords.clear();
+    cur().fitQueue = valid;
+    cur().fitting = true;
     dispatchNextFit();
 }
 
 void MainWindow::dispatchNextFit()
 {
-    if (!isFitting) return;
-    if (m_fitQueue.isEmpty()) {
-        isFitting = false;
-        if (m_fitSilent) {
+    if (m_fitTargetPane) setActivePane(m_fitTargetPane);
+    if (!cur().fitting) return;
+    if (cur().fitQueue.isEmpty()) {
+        cur().fitting = false;
+        if (cur().fitSilent) {
             bool anyOk = false;
-            for (const RoiFitRecord &rec : m_fitRecords) {
+            for (const RoiFitRecord &rec : cur().fitRecords) {
                 if (rec.ok) { anyOk = true; break; }
             }
-            m_fitSilent = false;
+            cur().fitSilent = false;
             if (anyOk) {
-                m_fitRefreshBackup.clear();
+                cur().fitRefreshBackup.clear();
                 rebuildFitCurves();
                 updateFitResultPanel();
                 refreshNuclideMarks();
             } else {
                 // 全部失败时保留上一帧结果，不把卡片换成失败提示
-                m_fitRecords = m_fitRefreshBackup;
-                m_fitRefreshBackup.clear();
+                cur().fitRecords = cur().fitRefreshBackup;
+                cur().fitRefreshBackup.clear();
             }
             return;
         }
@@ -1769,44 +2178,45 @@ void MainWindow::dispatchNextFit()
         updateFitResultPanel();
         statusBar()->showMessage(
             QStringLiteral("已完成 %1 个感兴趣区域的拟合，采集时按帧重算结果")
-                .arg(m_fitRecords.size()), 6000);
+                .arg(cur().fitRecords.size()), 6000);
         return;
     }
 
-    m_fitCurrent = m_fitQueue.takeFirst();
-    xFit.clear();
-    yFit.clear();
-    const int last = qMin(m_fitCurrent.second, m_data.size() - 1);
-    for (int i = m_fitCurrent.first; i <= last; ++i) {
-        xFit.push_back(static_cast<double>(i));
-        yFit.push_back(m_data.at(i) + 0.001);
+    cur().fitCurrent = cur().fitQueue.takeFirst();
+    cur().xFit.clear();
+    cur().yFit.clear();
+    const int last = qMin(cur().fitCurrent.second, cur().data.size() - 1);
+    for (int i = cur().fitCurrent.first; i <= last; ++i) {
+        cur().xFit.push_back(static_cast<double>(i));
+        cur().yFit.push_back(cur().data.at(i) + 0.001);
     }
-    if (xFit.size() < 8) {
+    if (cur().xFit.size() < 8) {
         RoiFitRecord rec;
-        rec.x1 = m_fitCurrent.first;
-        rec.x2 = m_fitCurrent.second;
+        rec.x1 = cur().fitCurrent.first;
+        rec.x2 = cur().fitCurrent.second;
         rec.error = QStringLiteral("有效道数不足");
-        m_fitRecords.append(rec);
+        cur().fitRecords.append(rec);
         dispatchNextFit();
         return;
     }
     QMetaObject::invokeMethod(m_fitWorker, "doFit", Qt::QueuedConnection,
-                              Q_ARG(std::vector<double>, xFit),
-                              Q_ARG(std::vector<double>, yFit));
+                              Q_ARG(std::vector<double>, cur().xFit),
+                              Q_ARG(std::vector<double>, cur().yFit));
 }
 
 void MainWindow::onCancelFittingClicked()
 {
-    isFitting = false;
-    m_fitQueue.clear();
-    m_fitRecords.clear();
-    m_liveFitRois.clear();
-    m_fitRefreshBackup.clear();
-    m_fitSilent = false;
+    cur().fitting = false;
+    m_fitTargetPane = nullptr;
+    cur().fitQueue.clear();
+    cur().fitRecords.clear();
+    cur().liveFitRois.clear();
+    cur().fitRefreshBackup.clear();
+    cur().fitSilent = false;
     clearFitCurves();
     clearFitResultCards();
-    xFit.clear();
-    yFit.clear();
+    cur().xFit.clear();
+    cur().yFit.clear();
     if (m_roiFitAction) m_roiFitAction->setEnabled(true);
     refreshNuclideMarks();
     statusBar()->showMessage(
@@ -1815,13 +2225,16 @@ void MainWindow::onCancelFittingClicked()
 
 void MainWindow::onFitFinished(bool success, const czt::FitResult& result, const QString& errorMsg)
 {
+    // 异步拟合的结果回到发起拟合的窗格；该窗格已关闭时结果直接丢弃
+    if (!m_fitTargetPane || m_panes.indexOf(m_fitTargetPane) < 0) return;
+    setActivePane(m_fitTargetPane);
     // 取消拟合之后到达的结果一律丢弃，避免把曲线重新画回谱图
-    if (!isFitting) return;
+    if (!cur().fitting) return;
 
     RoiFitRecord rec;
-    rec.x1 = m_fitCurrent.first;
-    rec.x2 = m_fitCurrent.second;
-    rec.x = xFit;
+    rec.x1 = cur().fitCurrent.first;
+    rec.x2 = cur().fitCurrent.second;
+    rec.x = cur().xFit;
     if (success) {
         rec.ok = true;
         rec.peak = result.popt[1];
@@ -1832,14 +2245,14 @@ void MainWindow::onFitFinished(bool success, const czt::FitResult& result, const
         rec.resolution = result.popt[1] != 0.0
                              ? result.fwhm / result.popt[1] * 100.0 : 0.0;
 
-        const int n = m_data.size();
+        const int n = cur().data.size();
         rec.peakKeV = m_engine->energyForChannel(rec.peak, n);
         const double fwhmKeV = qMax(0.0, rec.fwhm * m_engine->keVPerChannel(n));
         rec.nuclide = m_engine->nuclidesForPeak(
             rec.peakKeV, qMax(3.0, 1.5 * fwhmKeV), 3);
 
         std::vector<double> b, p, t;
-        czt::drawAll(xFit, result.popt, b, p, t);
+        czt::drawAll(cur().xFit, result.popt, b, p, t);
         rec.bkg = b;
         rec.peakCurve = p;
         rec.total = t;
@@ -1848,9 +2261,9 @@ void MainWindow::onFitFinished(bool success, const czt::FitResult& result, const
         qDebug() << errorMsg << endl;
     }
 
-    m_fitRecords.append(rec);
-    if (!m_fitSilent) {
-        if (rec.ok) appendFitCurve(m_fitRecords.last());
+    cur().fitRecords.append(rec);
+    if (!cur().fitSilent) {
+        if (rec.ok) appendFitCurve(cur().fitRecords.last());
         updateFitResultPanel();
         refreshNuclideMarks();
     }
@@ -1859,25 +2272,25 @@ void MainWindow::onFitFinished(bool success, const czt::FitResult& result, const
 
 void MainWindow::clearFitCurves()
 {
-    for (const FitCurveSet &set : m_fitCurveSets) {
-        m_chart->removeSeries(set.bkg);
-        m_chart->removeSeries(set.peak);
-        m_chart->removeSeries(set.total);
+    for (const FitCurveSet &set : cur().fitCurveSets) {
+        cur().chart->removeSeries(set.bkg);
+        cur().chart->removeSeries(set.peak);
+        cur().chart->removeSeries(set.total);
         delete set.bkg;
         delete set.peak;
         delete set.total;
     }
-    m_fitCurveSets.clear();
-    bkgSeries->clear();
-    peakSeries->clear();
-    fitSeries->clear();
-    if (chartView) chartView->refreshRoiItems();
+    cur().fitCurveSets.clear();
+    cur().bkg->clear();
+    cur().peak->clear();
+    cur().fit->clear();
+    if (cur().view) cur().view->refreshRoiItems();
 }
 
 void MainWindow::appendFitCurve(const RoiFitRecord &rec)
 {
     const int n = int(rec.x.size());
-    if (n == 0 || !m_axisX || !m_axisY) return;
+    if (n == 0 || !cur().axisX || !cur().axisY) return;
 
     QLineSeries *b = new QLineSeries();
     QLineSeries *p = new QLineSeries();
@@ -1900,15 +2313,15 @@ void MainWindow::appendFitCurve(const RoiFitRecord &rec)
     p->replace(pp);
     t->replace(tp);
 
-    m_chart->addSeries(b);
-    m_chart->addSeries(p);
-    m_chart->addSeries(t);
-    b->attachAxis(m_axisX);
-    b->attachAxis(m_axisY);
-    p->attachAxis(m_axisX);
-    p->attachAxis(m_axisY);
-    t->attachAxis(m_axisX);
-    t->attachAxis(m_axisY);
+    cur().chart->addSeries(b);
+    cur().chart->addSeries(p);
+    cur().chart->addSeries(t);
+    b->attachAxis(cur().axisX);
+    b->attachAxis(cur().axisY);
+    p->attachAxis(cur().axisX);
+    p->attachAxis(cur().axisY);
+    t->attachAxis(cur().axisX);
+    t->attachAxis(cur().axisY);
 
     // 多区域曲线沿用同一套配色，不生成图例条目
     b->setName(QString());
@@ -1919,33 +2332,33 @@ void MainWindow::appendFitCurve(const RoiFitRecord &rec)
     set.bkg = b;
     set.peak = p;
     set.total = t;
-    m_fitCurveSets.append(set);
-    if (chartView) chartView->refreshRoiItems();
+    cur().fitCurveSets.append(set);
+    if (cur().view) cur().view->refreshRoiItems();
 }
 
 void MainWindow::rebuildFitCurves()
 {
     clearFitCurves();
-    for (const RoiFitRecord &rec : m_fitRecords) {
+    for (const RoiFitRecord &rec : cur().fitRecords) {
         if (rec.ok) appendFitCurve(rec);
     }
 }
 
 void MainWindow::clearFitResultCards()
 {
-    for (QLabel *card : m_fitLabels) {
+    for (QLabel *card : cur().fitLabels) {
         if (!card) continue;
         card->hide();
         card->deleteLater();
     }
-    m_fitLabels.clear();
+    cur().fitLabels.clear();
 }
 
 void MainWindow::positionThumbnail()
 {
-    if (!m_thumbnail || !chartView) return;
-    const QRect vp = chartView->viewport()->rect();
-    QRect grid = chartView->plotViewRect();
+    if (!cur().thumbnail || !cur().view) return;
+    const QRect vp = cur().view->viewport()->rect();
+    QRect grid = cur().view->plotViewRect();
     if (grid.isEmpty()) grid = vp.adjusted(56, 16, -16, -40);
     const QRect area = vp.intersected(grid).adjusted(4, 4, -4, -4);
     if (area.width() < 180 || area.height() < 120) return;
@@ -1958,8 +2371,8 @@ void MainWindow::positionThumbnail()
     tw = qMin(tw, area.width() - 16);
     th = qMin(th, area.height() - 16);
     if (tw < 100 || th < 40) return;
-    if (m_thumbnail->width() != tw || m_thumbnail->height() != th)
-        m_thumbnail->setFixedSize(tw, th);
+    if (cur().thumbnail->width() != tw || cur().thumbnail->height() != th)
+        cur().thumbnail->setFixedSize(tw, th);
 
     // 位置同时受视口与绘图网格约束。右边界留在视口内，否则控件右半会被
     // 父视口裁掉，横轴右端刻度与边框都会消失。
@@ -1967,50 +2380,54 @@ void MainWindow::positionThumbnail()
     x = qBound(vp.left() + 4, x, vp.right() - tw - 4);
     int y = area.top() + 6;
     y = qBound(vp.top() + 4, y, vp.bottom() - th - 4);
-    m_thumbnail->move(x, y);
-    chartView->setTipBlockRect(m_thumbnail->isVisible() ? m_thumbnail->geometry() : QRect());
+    cur().thumbnail->move(x, y);
+    cur().view->setTipBlockRect(cur().thumbnail->isVisible() ? cur().thumbnail->geometry() : QRect());
 }
 
 /* 空谱时网格内给出一行提示，避免启动后整片绘图区看起来像未绘制完成。 */
 void MainWindow::updateEmptyHint()
 {
-    if (!m_emptyHint || !chartView) return;
+    if (!cur().emptyHint || !cur().view) return;
     bool empty = true;
-    for (int i = 0; i < m_data.size(); ++i) {
-        if (m_data.at(i) > 0.0) { empty = false; break; }
+    for (int i = 0; i < cur().data.size(); ++i) {
+        if (cur().data.at(i) > 0.0) { empty = false; break; }
     }
-    m_emptyHint->setVisible(empty);
+    cur().emptyHint->setVisible(empty);
     // 空谱时没有可缩略的全谱，收起右上角空白坐标框；载入谱后自动恢复
-    if (m_thumbnail) {
-        m_thumbnail->setVisible(!empty);
-        chartView->setTipBlockRect(!empty ? m_thumbnail->geometry() : QRect());
+    if (cur().thumbnail) {
+        cur().thumbnail->setVisible(!empty);
+        cur().view->setTipBlockRect(!empty ? cur().thumbnail->geometry() : QRect());
     }
     if (!empty) return;
 
-    const QRect vp = chartView->viewport()->rect();
+    const QRect vp = cur().view->viewport()->rect();
     if (vp.isEmpty()) return;
 
     const int w = qMin(420, qMax(180, vp.width() - 40));
-    m_emptyHint->setFixedSize(w, 62);
-    m_emptyHint->move(vp.center().x() - w / 2,
+    cur().emptyHint->setFixedSize(w, 62);
+    cur().emptyHint->move(vp.center().x() - w / 2,
                       vp.center().y() - 31);
 
-//    const QRect grid = chartView->plotViewRect();
+//    const QRect grid = cur().view->plotViewRect();
 //    if (grid.isEmpty()) return;
 //    const int w = qMin(420, qMax(180, grid.width() - 40));
-//    m_emptyHint->setFixedSize(w, 62);
+//    cur().emptyHint->setFixedSize(w, 62);
 //    const int top = qBound(grid.top(), grid.center().y() - 31, grid.bottom() - 62);
-//    m_emptyHint->move(grid.center().x() - w / 2, top);
+//    cur().emptyHint->move(grid.center().x() - w / 2, top);
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
-    if (obj == chartView->viewport() &&
-        (event->type() == QEvent::Resize || event->type() == QEvent::Show)) {
-        positionThumbnail();
-        updateEmptyHint();
-        updateFitResultPanel();
-        chartView->refreshRoiItems();
+    for (int i = 0; i < m_panes.size(); ++i) {
+        SpectrumPane *p = m_panes.at(i);
+        if (!p->view || obj != p->view->viewport()) continue;
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
+            refreshPaneVisuals(p);
+            p->view->refreshRoiItems();
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            setActivePane(p);
+        }
+        break;
     }
     return QMainWindow::eventFilter(obj, event);
 }
@@ -2020,18 +2437,18 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 void MainWindow::updateFitResultPanel()
 {
     clearFitResultCards();
-    if (m_fitRecords.isEmpty() || !m_chart || !m_axisX || !chartView) return;
+    if (cur().fitRecords.isEmpty() || !cur().chart || !cur().axisX || !cur().view) return;
 
-    const QRectF scenePlot = m_chart->plotArea();
+    const QRectF scenePlot = cur().chart->plotArea();
     if (scenePlot.isEmpty()) return;
     const QRectF plot = QRectF(
-        QPointF(chartView->mapFromScene(scenePlot.topLeft())),
-        QPointF(chartView->mapFromScene(scenePlot.bottomRight()))).normalized();
+        QPointF(cur().view->mapFromScene(scenePlot.topLeft())),
+        QPointF(cur().view->mapFromScene(scenePlot.bottomRight()))).normalized();
     if (plot.width() < 120.0 || plot.height() < 120.0) return;
 
     QList<QRect> occupied;
-    if (m_thumbnail)
-        occupied.append(m_thumbnail->geometry().adjusted(-4, -4, 4, 4));
+    if (cur().thumbnail)
+        occupied.append(cur().thumbnail->geometry().adjusted(-4, -4, 4, 4));
 
     // 与 ZoomChartView 的感兴趣区标记同一组颜色，卡片左边框用于对应区域
     static const char *const cardColors[] = {
@@ -2039,17 +2456,17 @@ void MainWindow::updateFitResultPanel()
         "#2f6db0", "#1f8a8a", "#b08020"
     };
 
-    for (int i = 0; i < m_fitRecords.size(); ++i) {
-        const RoiFitRecord &r = m_fitRecords.at(i);
+    for (int i = 0; i < cur().fitRecords.size(); ++i) {
+        const RoiFitRecord &r = cur().fitRecords.at(i);
         const double ch = r.ok ? r.peak : (double(r.x1) + double(r.x2)) / 2.0;
         const double ax = axisXFromChannel(ch);
-        if (ax < m_axisX->min() || ax > m_axisX->max()) continue;
-        const int idx = qBound(0, qRound(ch), m_data.size() - 1);
-        const QPointF scene = m_chart->mapToPosition(
-            QPointF(ax, axisYFromCount(m_data.at(idx))), m_series);
-        const QPointF peak = QPointF(chartView->mapFromScene(scene));
+        if (ax < cur().axisX->min() || ax > cur().axisX->max()) continue;
+        const int idx = qBound(0, qRound(ch), cur().data.size() - 1);
+        const QPointF scene = cur().chart->mapToPosition(
+            QPointF(ax, axisYFromCount(cur().data.at(idx))), cur().series);
+        const QPointF peak = QPointF(cur().view->mapFromScene(scene));
 
-        QLabel *card = new QLabel(chartView->viewport());
+        QLabel *card = new QLabel(cur().view->viewport());
         card->setObjectName(i == 0 ? QStringLiteral("fitResultLabel")
                                    : QStringLiteral("fitResultLabel_%1").arg(i));
         card->setTextFormat(Qt::RichText);
@@ -2135,7 +2552,7 @@ void MainWindow::updateFitResultPanel()
         card->move(placed.topLeft());
         card->show();
         occupied.append(placed);
-        m_fitLabels.append(card);
+        cur().fitLabels.append(card);
     }
 }
 
@@ -2143,20 +2560,20 @@ void MainWindow::updateThumbnail()
 {
     positionThumbnail();
     updateEmptyHint();
-    SpectrumThumbnail *t = static_cast<SpectrumThumbnail *>(m_thumbnail);
+    SpectrumThumbnail *t = static_cast<SpectrumThumbnail *>(cur().thumbnail);
     if (!t) return;
-    t->setSpectrum(m_data);
-    int c1 = 0, c2 = m_data.size();
-    if (m_axisX) {
-        c1 = qRound(chartView->fromAxisX(m_axisX->min()));
-        c2 = qRound(chartView->fromAxisX(m_axisX->max()));
+    t->setSpectrum(cur().data);
+    int c1 = 0, c2 = cur().data.size();
+    if (cur().axisX) {
+        c1 = qRound(cur().view->fromAxisX(cur().axisX->min()));
+        c2 = qRound(cur().view->fromAxisX(cur().axisX->max()));
     }
     t->setViewRange(c1, c2);
 }
 
 double MainWindow::axisXFromChannel(double ch) const
 {
-    return chartView ? chartView->toAxisX(ch) : ch;
+    return cur().view ? cur().view->toAxisX(ch) : ch;
 }
 
 double MainWindow::axisYFromCount(double y) const
@@ -2168,7 +2585,7 @@ double MainWindow::axisYFromCount(double y) const
    写下的活时间，两者都没有时取分析页可编辑的采集时长。 */
 double MainWindow::rateSeconds() const
 {
-    double t = m_acqSeconds;
+    double t = cur().seconds;
     if (m_isCollecting && m_acqTimer.isValid())
         t = m_acqTimer.elapsed() / 1000.0;
     if (t <= 0.0 && m_analysisPage)
@@ -2208,8 +2625,8 @@ QString MainWindow::yAxisTitle() const
 void MainWindow::syncYAxisPresentation()
 {
     const QString title = yAxisTitle();
-    if (chartView)
-        chartView->setHoverYFormat(!isLinear, yUnitDivisor(), title);
+    if (cur().view)
+        cur().view->setHoverYFormat(!isLinear, yUnitDivisor(), title);
     updateYAxisLabels();
     updateAcquisitionBar();
 }
@@ -2223,24 +2640,24 @@ void MainWindow::syncYAxisPresentation()
    放在标签左侧固定间距处，两种坐标与两种单位下都不会相互压字。 */
 void MainWindow::updateYAxisLabels()
 {
-    if (!m_chart || !m_axisY || !m_axisX || !m_series) return;
-    QGraphicsScene *scene = m_chart->scene();
+    if (!cur().chart || !cur().axisY || !cur().axisX || !cur().series) return;
+    QGraphicsScene *scene = cur().chart->scene();
     if (!scene) return;
-    const QRectF plot = m_chart->plotArea();
+    const QRectF plot = cur().chart->plotArea();
     if (plot.width() <= 0.0 || plot.height() <= 0.0) return;
 
-    for (QGraphicsItem *item : m_yAxisItems) delete item;
-    m_yAxisItems.clear();
+    for (QGraphicsItem *item : cur().yItems) delete item;
+    cur().yItems.clear();
 
-    const double lo = m_axisY->min();
-    const double hi = m_axisY->max();
+    const double lo = cur().axisY->min();
+    const double hi = cur().axisY->max();
     if (!(hi > lo)) return;
 
-    const int ticks = qMax(3, m_axisY->tickCount() + 1);
+    const int ticks = qMax(3, cur().axisY->tickCount() + 1);
     const double t = yUnitDivisor();
-    const QFont font = m_axisY->labelsFont();
-    const QBrush brush(m_axisY->labelsBrush());
-    QPen gridPen = m_axisY->gridLinePen();
+    const QFont font = cur().axisY->labelsFont();
+    const QBrush brush(cur().axisY->labelsBrush());
+    QPen gridPen = cur().axisY->gridLinePen();
     gridPen.setWidthF(1.0);
 
     struct TickLabel {
@@ -2252,16 +2669,16 @@ void MainWindow::updateYAxisLabels()
 
     // 先创建标签并量出最大宽度，位置等标题排定后统一设置
     auto drawTick = [&](double axisValue, const QString &text) {
-        const QPointF p = m_chart->mapToPosition(
-            QPointF(m_axisX->min(), axisValue), m_series);
+        const QPointF p = cur().chart->mapToPosition(
+            QPointF(cur().axisX->min(), axisValue), cur().series);
         if (p.y() < plot.top() - 1.0 || p.y() > plot.bottom() + 1.0) return;
         QGraphicsLineItem *line = scene->addLine(
             plot.left(), p.y(), plot.right(), p.y(), gridPen);
         line->setZValue(0.5);
-        m_yAxisItems.append(line);
+        cur().yItems.append(line);
         QGraphicsSimpleTextItem *label = scene->addSimpleText(text, font);
         label->setBrush(brush);
-        m_yAxisItems.append(label);
+        cur().yItems.append(label);
         maxLabelWidth = qMax(maxLabelWidth, label->boundingRect().width());
         labels.append(TickLabel{p.y(), label});
     };
@@ -2303,10 +2720,10 @@ void MainWindow::updateYAxisLabels()
     // 竖排轴标题。绕原点旋转 -90 度后，水平方向占文字高度，垂直方向占
     // 文字宽度；据此把标题放在刻度标签左侧，并在绘图区垂直居中。
     QGraphicsSimpleTextItem *title = scene->addSimpleText(
-        yAxisTitle(), m_axisY->titleFont());
-    title->setBrush(m_axisY->titleBrush());
+        yAxisTitle(), cur().axisY->titleFont());
+    title->setBrush(cur().axisY->titleBrush());
     title->setRotation(-90);
-    m_yAxisItems.append(title);
+    cur().yItems.append(title);
     const QRectF tr = title->boundingRect();
     const double labelRight = plot.left() - 8.0;
     const double titleRight = labelRight - maxLabelWidth - 12.0;
@@ -2321,7 +2738,7 @@ void MainWindow::updateYAxisLabels()
 
 QString MainWindow::roiRangeLabel(int x1, int x2) const
 {
-    return chartView ? chartView->roiRangeText(x1, x2)
+    return cur().view ? cur().view->roiRangeText(x1, x2)
                      : QStringLiteral("%1 至 %2 道").arg(x1).arg(x2);
 }
 
@@ -2372,30 +2789,28 @@ void MainWindow::onEnergyAxisToggled(bool enabled)
 
 void MainWindow::syncAxisMode()
 {
-    const int n = m_data.size();
+    const int n = cur().data.size();
     // 先按旧映射记下当前视图对应的道址范围，切换或改刻度后保持同一段谱
     double c1 = 0.0, c2 = double(n);
-    if (m_axisX) {
-        c1 = chartView->fromAxisX(m_axisX->min());
-        c2 = chartView->fromAxisX(m_axisX->max());
+    if (cur().axisX) {
+        c1 = cur().view->fromAxisX(cur().axisX->min());
+        c2 = cur().view->fromAxisX(cur().axisX->max());
     }
     // 原轴上限按 8192 道设定，载入 6000 道谱后应收到实际道数，避免能量轴
     // 在谱线末端之外多出一段空白区间
     c1 = qBound(0.0, c1, double(n));
     c2 = qBound(0.0, c2, double(n));
-    chartView->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
+    cur().view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
                            m_engine->keVPerChannel(n), n);
-    if (m_axisX) {
-        m_axisX->setTitleText(m_energyAxis
+    if (cur().axisX) {
+        cur().axisX->setTitleText(m_energyAxis
                                   ? QStringLiteral("能量 keV")
                                   : QStringLiteral("道址"));
-        m_axisX->setLabelFormat(m_energyAxis ? "%.1f" : "%d");
+        cur().axisX->setLabelFormat(m_energyAxis ? "%.1f" : "%d");
         if (c2 > c1)
-            m_axisX->setRange(chartView->toAxisX(c1), chartView->toAxisX(c2));
+            cur().axisX->setRange(cur().view->toAxisX(c1), cur().view->toAxisX(c2));
     }
-    refreshSpectrumDisplay();
-    rebuildFitCurves();
-    updateThumbnail();
+    for (SpectrumPane *p : m_panes) refreshPaneVisuals(p);
     updateFitResultPanel();
 }
 
@@ -2472,19 +2887,19 @@ void MainWindow::onExportResponse()
 
 void MainWindow::onStatisticsRequested(int x1, int x2)
 {
-    if (m_data.isEmpty()) {
+    if (cur().data.isEmpty()) {
         statusBar()->showMessage(QStringLiteral("当前没有可统计的能谱"), 4000);
         return;
     }
 
-    const int a = qBound(0, qMin(x1, x2), m_data.size() - 1);
-    const int b = qBound(0, qMax(x1, x2), m_data.size() - 1);
+    const int a = qBound(0, qMin(x1, x2), cur().data.size() - 1);
+    const int b = qBound(0, qMax(x1, x2), cur().data.size() - 1);
     const int n = b - a + 1;
 
     double gross = 0.0, weighted = 0.0, maxCount = 0.0;
     int maxChannel = a;
     for (int i = a; i <= b; ++i) {
-        const double v = m_data.at(i);
+        const double v = cur().data.at(i);
         gross += v;
         weighted += v * double(i);
         if (v > maxCount) {
@@ -2497,8 +2912,8 @@ void MainWindow::onStatisticsRequested(int x1, int x2)
     int w = qMax(3, n / 10);
     w = qMin(w, qMax(1, n / 3));
     double leftMean = 0.0, rightMean = 0.0;
-    for (int i = a; i < a + w; ++i) leftMean += m_data.at(i);
-    for (int i = b - w + 1; i <= b; ++i) rightMean += m_data.at(i);
+    for (int i = a; i < a + w; ++i) leftMean += cur().data.at(i);
+    for (int i = b - w + 1; i <= b; ++i) rightMean += cur().data.at(i);
     leftMean /= double(w);
     rightMean /= double(w);
     double background = 0.0;
@@ -2509,8 +2924,8 @@ void MainWindow::onStatisticsRequested(int x1, int x2)
     const double net = gross - background;
     const double centroid = gross > 0.0 ? weighted / gross : 0.0;
 
-    const QString rate = m_acqSeconds > 0.0
-        ? QString::number(net / m_acqSeconds, 'f', 3) + QStringLiteral(" cps")
+    const QString rate = cur().seconds > 0.0
+        ? QString::number(net / cur().seconds, 'f', 3) + QStringLiteral(" cps")
         : QStringLiteral("采集时长未记录");
 
     delete m_statDialog;
@@ -2528,8 +2943,8 @@ void MainWindow::onStatisticsRequested(int x1, int x2)
            QStringLiteral("%1 至 %2，共 %3 道").arg(a).arg(b).arg(n));
     addRow(QStringLiteral("能量范围"),
            QStringLiteral("%1 至 %2 keV")
-               .arg(m_engine->energyForChannel(a, m_data.size()), 0, 'f', 2)
-               .arg(m_engine->energyForChannel(b, m_data.size()), 0, 'f', 2));
+               .arg(m_engine->energyForChannel(a, cur().data.size()), 0, 'f', 2)
+               .arg(m_engine->energyForChannel(b, cur().data.size()), 0, 'f', 2));
     addRow(QStringLiteral("总计数"), QString::number(gross, 'f', 1));
     addRow(QStringLiteral("本底计数"), QString::number(background, 'f', 1));
     addRow(QStringLiteral("净计数"), QString::number(net, 'f', 1));
@@ -2538,7 +2953,7 @@ void MainWindow::onStatisticsRequested(int x1, int x2)
            QStringLiteral("%1，位于 %2 道")
                .arg(maxCount, 0, 'f', 1).arg(maxChannel));
     addRow(QStringLiteral("质心道址"), QString::number(centroid, 'f', 2));
-    addRow(QStringLiteral("采集时长"), QString::number(m_acqSeconds, 'f', 2)
+    addRow(QStringLiteral("采集时长"), QString::number(cur().seconds, 'f', 2)
                                           + QStringLiteral(" s"));
     addRow(QStringLiteral("净计数率"), rate);
 
@@ -2564,45 +2979,45 @@ void MainWindow::onBackgroundRequested()
         return;
     }
 
-    const QVector<double> bg = resampleSpectrum(raw, m_data.size());
-    if (!m_hasBackground || m_originalData.size() != m_data.size())
-        m_originalData = m_data;
+    const QVector<double> bg = resampleSpectrum(raw, cur().data.size());
+    if (!cur().hasBackground || cur().originalData.size() != cur().data.size())
+        cur().originalData = cur().data;
 
-    for (int i = 0; i < m_data.size(); ++i)
-        m_data[i] = qMax(0.0, m_originalData.at(i) - bg.at(i));
+    for (int i = 0; i < cur().data.size(); ++i)
+        cur().data[i] = qMax(0.0, cur().originalData.at(i) - bg.at(i));
 
-    m_backgroundData = bg;
-    m_backgroundFile = QFileInfo(path).fileName();
-    m_hasBackground = true;
+    cur().backgroundData = bg;
+    cur().backgroundFile = QFileInfo(path).fileName();
+    cur().hasBackground = true;
     refreshSpectrumDisplay();
     statusBar()->showMessage(
         QStringLiteral("已按 %1 扣除本底谱，扣本底后的谱用于后续解谱与识别")
-            .arg(m_backgroundFile), 6000);
+            .arg(cur().backgroundFile), 6000);
 }
 
 void MainWindow::onRestoreSpectrum()
 {
-    if (!m_hasBackground || m_originalData.size() != m_data.size()) {
+    if (!cur().hasBackground || cur().originalData.size() != cur().data.size()) {
         statusBar()->showMessage(QStringLiteral("当前能谱未扣除本底"), 4000);
         return;
     }
-    m_data = m_originalData;
-    m_hasBackground = false;
+    cur().data = cur().originalData;
+    cur().hasBackground = false;
     refreshSpectrumDisplay();
     statusBar()->showMessage(QStringLiteral("已恢复原始能谱"), 4000);
 }
 
 void MainWindow::refreshSpectrumDisplay()
 {
-    m_dataLog.resize(m_data.size());
+    cur().dataLog.resize(cur().data.size());
     QVector<QPointF> points;
-    points.reserve(m_data.size());
-    for (int i = 0; i < m_data.size(); ++i) {
-        m_dataLog[i] = m_data.at(i) > 0.0 ? std::log10(m_data.at(i)) : 0.0;
+    points.reserve(cur().data.size());
+    for (int i = 0; i < cur().data.size(); ++i) {
+        cur().dataLog[i] = cur().data.at(i) > 0.0 ? std::log10(cur().data.at(i)) : 0.0;
         points.append(QPointF(axisXFromChannel(i),
-                              axisYFromCount(m_data.at(i))));
+                              axisYFromCount(cur().data.at(i))));
     }
-    chartView->updateData(m_series, points);
+    cur().view->updateData(cur().series, points);
     if (m_analysisPage) m_analysisPage->refreshAcquisition();
     refreshNuclideMarks();
     updateThumbnail();
@@ -2612,21 +3027,21 @@ void MainWindow::refreshSpectrumDisplay()
 
 void MainWindow::resetBackgroundBaseline()
 {
-    m_originalData.clear();
-    m_backgroundData.clear();
-    m_backgroundFile.clear();
-    m_hasBackground = false;
+    cur().originalData.clear();
+    cur().backgroundData.clear();
+    cur().backgroundFile.clear();
+    cur().hasBackground = false;
 }
 
 void MainWindow::updateAcquisitionBar()
 {
     if (!m_acqBar) return;
     const double seconds = elapsedRealSeconds();
-    const QString start = m_acqStart.isValid()
-        ? m_acqStart.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
+    const QString start = cur().startTime.isValid()
+        ? cur().startTime.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
         : QStringLiteral("未记录");
-    const QString source = m_acqSource.isEmpty()
-        ? QStringLiteral("当前谱") : m_acqSource;
+    const QString source = cur().source.isEmpty()
+        ? QStringLiteral("当前谱") : cur().source;
     const QString unit = m_yRateMode
         ? QStringLiteral("  ·  纵轴 count/s")
         : QStringLiteral("  ·  纵轴 count");
@@ -2635,14 +3050,14 @@ void MainWindow::updateAcquisitionBar()
             .arg(start)
             .arg(seconds, 0, 'f', 2)
             .arg(source)
-            .arg(m_data.size())
+            .arg(cur().data.size())
             .arg(unit));
 
     // 折算分母与停止条件读数放在提示里，避免信息栏文字过长被右侧分析栏裁掉
     QString tip;
     if (m_yRateMode) {
         const double divisor = yUnitDivisor();
-        const bool recorded = m_acqSeconds > 0.0 ||
+        const bool recorded = cur().seconds > 0.0 ||
             (m_isCollecting && m_acqTimer.isValid());
         tip = recorded
             ? QStringLiteral("事例率按采集活时间折算，当前分母 %1 s")
@@ -2688,31 +3103,31 @@ void MainWindow::updateAcquisitionBar()
 SpectrumAcqInfo MainWindow::acquisitionInfo() const
 {
     SpectrumAcqInfo info;
-    info.startTime = m_acqStart;
-    info.seconds = m_acqSeconds;
-    info.source = m_acqSource.isEmpty()
-                      ? QStringLiteral("当前采集谱") : m_acqSource;
+    info.startTime = cur().startTime;
+    info.seconds = cur().seconds;
+    info.source = cur().source.isEmpty()
+                      ? QStringLiteral("当前采集谱") : cur().source;
     return info;
 }
 
 void MainWindow::onPeakMarkRequested(double keV, const QString &label)
 {
-    m_peakMarkKeV = keV;
-    m_peakMarkLabel = label;
-    m_nuclideMarkName.clear();
-    m_nuclideLinesKeV.clear();
+    cur().peakMarkKeV = keV;
+    cur().peakMarkLabel = label;
+    cur().nuclideMarkName.clear();
+    cur().nuclideLinesKeV.clear();
     rebuildMarkChannels();
     refreshNuclideMarks();
 }
 
 void MainWindow::onPeakMarkCleared()
 {
-    m_peakMarkKeV = -1.0;
-    m_peakMarkLabel.clear();
-    m_nuclideMarkName.clear();
-    m_nuclideLinesKeV.clear();
-    m_markChannels.clear();
-    m_markLabels.clear();
+    cur().peakMarkKeV = -1.0;
+    cur().peakMarkLabel.clear();
+    cur().nuclideMarkName.clear();
+    cur().nuclideLinesKeV.clear();
+    cur().markChannels.clear();
+    cur().markLabels.clear();
     refreshNuclideMarks();
 }
 
@@ -2721,10 +3136,10 @@ void MainWindow::onPeakMarkCleared()
 void MainWindow::onNuclideMarkRequested(const QString &nuclide,
                                         const QVector<double> &peakKeV)
 {
-    m_nuclideMarkName = nuclide;
-    m_nuclideLinesKeV = peakKeV;
-    m_peakMarkKeV = -1.0;
-    m_peakMarkLabel.clear();
+    cur().nuclideMarkName = nuclide;
+    cur().nuclideLinesKeV = peakKeV;
+    cur().peakMarkKeV = -1.0;
+    cur().peakMarkLabel.clear();
     rebuildMarkChannels();
     refreshNuclideMarks();
 }
@@ -2733,64 +3148,64 @@ void MainWindow::onNuclideMarkRequested(const QString &nuclide,
    道数切换、刻度改变或横轴缩放后，标记仍落在同一个物理能量。 */
 void MainWindow::rebuildMarkChannels()
 {
-    m_markChannels.clear();
-    m_markLabels.clear();
-    if (!m_engine || m_data.size() < 2) return;
+    cur().markChannels.clear();
+    cur().markLabels.clear();
+    if (!m_engine || cur().data.size() < 2) return;
 
-    if (m_peakMarkKeV >= 0.0) {
-        const double ch = m_engine->channelForEnergy(m_peakMarkKeV, m_data.size());
-        if (ch < 0.0 || ch > double(m_data.size())) return;
-        m_markChannels << ch;
-        m_markLabels << m_peakMarkLabel;
+    if (cur().peakMarkKeV >= 0.0) {
+        const double ch = m_engine->channelForEnergy(cur().peakMarkKeV, cur().data.size());
+        if (ch < 0.0 || ch > double(cur().data.size())) return;
+        cur().markChannels << ch;
+        cur().markLabels << cur().peakMarkLabel;
         return;
     }
 
-    if (m_nuclideLinesKeV.isEmpty()) return;
-    const int n = m_data.size();
-    for (double keV : m_nuclideLinesKeV) {
+    if (cur().nuclideLinesKeV.isEmpty()) return;
+    const int n = cur().data.size();
+    for (double keV : cur().nuclideLinesKeV) {
         const double ch = m_engine->channelForEnergy(keV, n);
         if (ch < 0.0 || ch > double(n)) continue;
-        m_markChannels << ch;
-        m_markLabels << QString::number(keV, 'f', 1);
+        cur().markChannels << ch;
+        cur().markLabels << QString::number(keV, 'f', 1);
     }
 }
 
 void MainWindow::refreshNuclideMarks()
 {
     rebuildMarkChannels();
-    QGraphicsScene *s = chartView ? chartView->scene() : nullptr;
+    QGraphicsScene *s = cur().view ? cur().view->scene() : nullptr;
     if (!s) return;
-    for (QGraphicsItem *item : m_markItems) {
+    for (QGraphicsItem *item : cur().markItems) {
         s->removeItem(item);
         delete item;
     }
-    m_markItems.clear();
-    if (!m_chart) return;
+    cur().markItems.clear();
+    if (!cur().chart) return;
 
-    const QRectF plot = chartView->plotGridRect();
+    const QRectF plot = cur().view->plotGridRect();
     if (plot.isEmpty()) return;
     QFont font;
     font.setPointSizeF(9.0);
     font.setBold(true);
     const QPen linePen(QColor(0xc0, 0x30, 0x30), 2.0, Qt::SolidLine);
-    const int limit = chartView->maxChannel();
+    const int limit = cur().view->maxChannel();
 
     double lastLabelRight = -1.0e9;
     int row = 0;
-    for (int i = 0; i < m_markChannels.size(); ++i) {
-        const double ch = m_markChannels.at(i);
+    for (int i = 0; i < cur().markChannels.size(); ++i) {
+        const double ch = cur().markChannels.at(i);
         if (ch < 0.0 || ch > double(limit)) continue;
-        const QPointF p = m_chart->mapToPosition(
-            QPointF(axisXFromChannel(ch), 0.0), m_series);
+        const QPointF p = cur().chart->mapToPosition(
+            QPointF(axisXFromChannel(ch), 0.0), cur().series);
         if (p.x() < plot.left() || p.x() > plot.right()) continue;
 
         QGraphicsLineItem *line = s->addLine(
             p.x(), plot.bottom(), p.x(), plot.top() + 20.0, linePen);
         line->setZValue(12.0);
-        m_markItems.append(line);
+        cur().markItems.append(line);
 
         QGraphicsSimpleTextItem *label =
-            s->addSimpleText(m_markLabels.value(i), font);
+            s->addSimpleText(cur().markLabels.value(i), font);
         label->setBrush(QBrush(QColor(0x30, 0x30, 0x30)));
         const double w = label->boundingRect().width();
         double tx = qMin(p.x() - w / 2.0, plot.right() - w - 2.0);
@@ -2802,8 +3217,8 @@ void MainWindow::refreshNuclideMarks()
         }
         double ty = plot.top() + 4.0 + double(rowNow) * 15.0;
         // 缩略图移到右上角后，落在它下方的核素标注顺延一行，避免被遮住
-        if (m_thumbnail) {
-            const QRect tr = m_thumbnail->geometry();
+        if (cur().thumbnail) {
+            const QRect tr = cur().thumbnail->geometry();
             if (tx + w > tr.left() - 2.0 && tx < tr.right() + 2.0 &&
                 ty < tr.bottom() + 4.0)
                 ty = qMax(ty, tr.bottom() + 6.0 + double(rowNow) * 15.0);
@@ -2811,7 +3226,7 @@ void MainWindow::refreshNuclideMarks()
         label->setPos(tx, ty);
         label->setZValue(13.0);
         lastLabelRight = tx + w;
-        m_markItems.append(label);
+        cur().markItems.append(label);
         ++row;
     }
 
@@ -2862,42 +3277,42 @@ void MainWindow::applyChannelCount(int channels)
         for (int i = old; i < n; ++i) v[i] = 0.0;
     };
     m_maxChannel = n;
-    fitLength(m_data);
-    fitLength(m_dataLog);
-    if (!m_originalData.isEmpty()) fitLength(m_originalData);
-    if (!m_backgroundData.isEmpty()) fitLength(m_backgroundData);
+    fitLength(cur().data);
+    fitLength(cur().dataLog);
+    if (!cur().originalData.isEmpty()) fitLength(cur().originalData);
+    if (!cur().backgroundData.isEmpty()) fitLength(cur().backgroundData);
 
     // 超出新道数上限的选区、拟合曲线、峰标注与结果卡片不再有效
-    isFitting = false;
-    m_fitQueue.clear();
-    m_fitRecords.clear();
-    m_liveFitRois.clear();
-    m_fitRefreshBackup.clear();
-    m_fitSilent = false;
-    xFit.clear();
-    yFit.clear();
+    cur().fitting = false;
+    cur().fitQueue.clear();
+    cur().fitRecords.clear();
+    cur().liveFitRois.clear();
+    cur().fitRefreshBackup.clear();
+    cur().fitSilent = false;
+    cur().xFit.clear();
+    cur().yFit.clear();
     clearFitCurves();
     clearFitResultCards();
     if (m_roiFitAction) m_roiFitAction->setEnabled(true);
-    if (chartView->markedRoiCount() > 0) chartView->clearAllRois();
+    if (cur().view->markedRoiCount() > 0) cur().view->clearAllRois();
     if (m_analysisPage) m_analysisPage->clearAnalysisResults();
 
-    chartView->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
+    cur().view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
                            m_engine->keVPerChannel(n), n);
-    if (m_axisX) {
-        m_axisX->setTitleText(m_energyAxis
+    if (cur().axisX) {
+        cur().axisX->setTitleText(m_energyAxis
                                   ? QStringLiteral("能量 keV")
                                   : QStringLiteral("道址"));
-        m_axisX->setLabelFormat(m_energyAxis ? "%.1f" : "%d");
-        m_axisX->setRange(chartView->toAxisX(0.0),
-                          chartView->toAxisX(double(n)));
+        cur().axisX->setLabelFormat(m_energyAxis ? "%.1f" : "%d");
+        cur().axisX->setRange(cur().view->toAxisX(0.0),
+                          cur().view->toAxisX(double(n)));
     }
     // 复位视图以新道数的全谱为准，避免再次复位时回到旧上限
-    chartView->saveInitialRange();
+    cur().view->saveInitialRange();
 
     refreshSpectrumDisplay();
     rebuildFitCurves();
-    chartView->refreshRoiItems();
+    cur().view->refreshRoiItems();
     if (m_deviceInfoPage) m_deviceInfoPage->setMaxChannel(n);
     statusBar()->showMessage(
         QStringLiteral("道数已切换为 %1 道，横轴、谱长度与缩略图已同步").arg(n), 6000);
@@ -2930,35 +3345,35 @@ bool MainWindow::readSpe(const QString& path, QVector<double>& counts) {
     if (!spectrum_io::readAny(path, &m)) return false;
 
     counts = m.counts;
-    m_acqStart = (m.hasMeasuredAt && m.measuredAt.isValid())
+    cur().startTime = (m.hasMeasuredAt && m.measuredAt.isValid())
                      ? m.measuredAt : QFileInfo(path).lastModified();
-    m_acqSource = QFileInfo(path).fileName();
+    cur().source = QFileInfo(path).fileName();
 
     // 旧版简写文件把道数写在 $MEAS_TIM: 的第二个数上，不作为采集时长
-    m_acqSeconds = 0.0;
+    cur().seconds = 0.0;
     if (m.hasMeasTime) {
-        if (m.liveSeconds > 0.0) m_acqSeconds = m.liveSeconds;
+        if (m.liveSeconds > 0.0) cur().seconds = m.liveSeconds;
         else if (m.realSeconds > 0.0 &&
                  fabs(m.realSeconds - double(counts.size())) > 0.5)
-            m_acqSeconds = m.realSeconds;
+            cur().seconds = m.realSeconds;
     }
 
-    if (chartView && !m.rois.isEmpty())
-        chartView->setMarkedRois(m.rois);
+    if (cur().view && !m.rois.isEmpty())
+        cur().view->setMarkedRois(m.rois);
     return true;
 }
 
 bool MainWindow::writeSpe(const std::string& path, const QVector<double>& counts) {
     spectrum_io::Meta m;
     m.counts = counts;
-    m.description = m_acqSource.isEmpty()
-                        ? QStringLiteral("CZT 能谱") : m_acqSource;
-    m.source = m_acqSource;
-    m.hasMeasuredAt = m_acqStart.isValid();
-    m.measuredAt = m_acqStart;
-    m.liveSeconds = m_acqSeconds;
-    m.realSeconds = m_acqSeconds;
-    m.hasMeasTime = m_acqSeconds > 0.0;
+    m.description = cur().source.isEmpty()
+                        ? QStringLiteral("CZT 能谱") : cur().source;
+    m.source = cur().source;
+    m.hasMeasuredAt = cur().startTime.isValid();
+    m.measuredAt = cur().startTime;
+    m.liveSeconds = cur().seconds;
+    m.realSeconds = cur().seconds;
+    m.hasMeasTime = cur().seconds > 0.0;
 
     const int n = counts.size();
     if (m_analysisPage && n > 0) {
@@ -2967,7 +3382,7 @@ bool MainWindow::writeSpe(const std::string& path, const QVector<double>& counts
         m.binKeV = (fullScale - m.offsetKeV) / double(n);
         if (m.binKeV <= 0.0) m.binKeV = 0.0;
     }
-    if (chartView) m.rois = chartView->markedRois();
+    if (cur().view) m.rois = cur().view->markedRois();
 
     QString err;
     const bool ok = spectrum_io::writeAny(QString::fromStdString(path), m, &err);
