@@ -299,7 +299,7 @@ MainWindow::MainWindow(QWidget *parent)
         "QToolButton { color: #20242b; padding: 2px 4px; border: 1px solid transparent; border-radius: 4px; }"
         "QToolButton:hover { background: #dfeaf8; border-radius: 4px; }"
         "QToolButton:disabled { color: #9aa0a8; }"
-        "QLabel#ribbonGroup { color: #69737f; font-size: 10px; margin-top: 0px; padding: 0px; }");
+        "QLabel#ribbonGroup { color: #69737f; font-size: 10pt; margin-top: 0px; padding: 0px; }");
 
     auto groupLabel = [this](const QString &text) {
         QLabel *label = new QLabel(text, m_mainToolBar);
@@ -350,7 +350,7 @@ MainWindow::MainWindow(QWidget *parent)
     QAction *portOpenAct = createToolAction(QStringLiteral("打开串口"), portOpenIcon);
     m_openCloseAction = portOpenAct;
     m_portStatus = new QLabel(QStringLiteral("未连接"), m_mainToolBar);
-    m_portStatus->setStyleSheet("color: #77818e; font-size: 10px;");
+    m_portStatus->setStyleSheet("color: #77818e; font-size: 10pt;");
     m_mainToolBar->addWidget(m_portStatus);
     m_mainToolBar->addSeparator();
 
@@ -626,10 +626,12 @@ MainWindow::MainWindow(QWidget *parent)
     // 大屏最大化时坐标轴文字与工具栏、表格保持同一字号量级。
     // 刻度 10 pt、轴标题 11 pt，自绘的纵轴刻度与标题取同一组字体。
     QFont axisLabelFont = axisX->labelsFont();
+    axisLabelFont.setFamily(QStringLiteral("Microsoft YaHei"));
     axisLabelFont.setPointSizeF(10.0);
     axisX->setLabelsFont(axisLabelFont);
     axisY->setLabelsFont(axisLabelFont);
     QFont axisTitleFont = axisX->titleFont();
+    axisTitleFont.setFamily(QStringLiteral("Microsoft YaHei"));
     axisTitleFont.setPointSizeF(11.0);
     axisTitleFont.setBold(true);
     axisX->setTitleFont(axisTitleFont);
@@ -987,7 +989,7 @@ void MainWindow::onOpenClosePort()
         m_serialPort->close();
         m_openCloseAction->setText("打开串口");
         m_portStatus->setText("未连接");
-        m_portStatus->setStyleSheet("color: gray;");
+        m_portStatus->setStyleSheet("color: #77818e; font-size: 10pt;");
     } else {
         QString portName = m_portBox->currentText();
         if (portName.isEmpty()) {
@@ -1006,7 +1008,7 @@ void MainWindow::onOpenClosePort()
         }
         m_openCloseAction->setText("关闭串口");
         m_portStatus->setText("已连接: " + portName);
-        m_portStatus->setStyleSheet("color: green;");
+        m_portStatus->setStyleSheet("color: #2e8b57; font-size: 10pt;");
 
         // 串口打开后自动读取设备信息
         sendReadVoltageCoefficient();
@@ -1077,7 +1079,7 @@ void MainWindow::onSerialError(QSerialPort::SerialPortError error)
         m_serialPort->close();
         m_openCloseAction->setText("打开串口");
         m_portStatus->setText("未连接");
-        m_portStatus->setStyleSheet("color: gray;");
+        m_portStatus->setStyleSheet("color: #77818e; font-size: 10pt;");
     }
 }
 
@@ -2146,10 +2148,12 @@ SpectrumPane *MainWindow::createSpectrumPane(QWidget *parent)
     p->fit->attachAxis(p->axisY);
 
     QFont labelFont = p->axisX->labelsFont();
+    labelFont.setFamily(QStringLiteral("Microsoft YaHei"));
     labelFont.setPointSizeF(10.0);
     p->axisX->setLabelsFont(labelFont);
     p->axisY->setLabelsFont(labelFont);
     QFont titleFont = p->axisX->titleFont();
+    titleFont.setFamily(QStringLiteral("Microsoft YaHei"));
     titleFont.setPointSizeF(11.0);
     titleFont.setBold(true);
     p->axisX->setTitleFont(titleFont);
@@ -2356,13 +2360,11 @@ void MainWindow::refreshPaneVisuals(SpectrumPane *pane)
         pane->view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
                                 m_engine->keVPerChannel(pane->data.size()),
                                 pane->data.size());
+    // refreshSpectrumDisplay 已含谱线重建、核素标记、缩略图与纵轴标签
     refreshSpectrumDisplay();
     rebuildFitCurves();
     updateYAxisLabels();
-    positionThumbnail();
     updateEmptyHint();
-    refreshNuclideMarks();
-    if (saved == idx) updateFitResultPanel();
     m_activePane = saved;
 }
 
@@ -3479,10 +3481,12 @@ QString MainWindow::roiRangeLabel(int x1, int x2) const
 
 void MainWindow::calMode(bool calModeFlag)
 {
+    if (isLinear == calModeFlag) return;
     isLinear = calModeFlag;
-    refreshSpectrumDisplay();
-    rebuildFitCurves();
-    syncYAxisPresentation();
+    /* 纵轴刻度依赖线性/对数模式，所有窗格都要重算自绘标签与谱线纵坐标，
+       只刷新活动窗格会让切回的另一窗格保留旧刻度。 */
+    for (SpectrumPane *p : m_panes) refreshPaneVisuals(p);
+    updateFitResultPanel();
 }
 
 void MainWindow::onScaleModeChanged(int index)
@@ -3500,7 +3504,9 @@ void MainWindow::onYUnitChanged(int index)
     m_yRateMode = rate;
     if (m_countAction) m_countAction->setChecked(!rate);
     if (m_rateAction) m_rateAction->setChecked(rate);
-    syncYAxisPresentation();
+    /* 事例率换算改变自绘纵轴标签与悬停读数，逐窗格刷新保持一致 */
+    for (SpectrumPane *p : m_panes) refreshPaneVisuals(p);
+    updateFitResultPanel();
 }
 
 void MainWindow::onEnergyAxisToggled(bool enabled)
@@ -3524,26 +3530,27 @@ void MainWindow::onEnergyAxisToggled(bool enabled)
 
 void MainWindow::syncAxisMode()
 {
-    const int n = cur().data.size();
-    // 先按旧映射记下当前视图对应的道址范围，切换或改刻度后保持同一段谱
-    double c1 = 0.0, c2 = double(n);
-    if (cur().axisX) {
-        c1 = cur().view->fromAxisX(cur().axisX->min());
-        c2 = cur().view->fromAxisX(cur().axisX->max());
-    }
-    // 原轴上限按 8192 道设定，载入 6000 道谱后应收到实际道数，避免能量轴
-    // 在谱线末端之外多出一段空白区间
-    c1 = qBound(0.0, c1, double(n));
-    c2 = qBound(0.0, c2, double(n));
-    cur().view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
-                           m_engine->keVPerChannel(n), n);
-    if (cur().axisX) {
-        cur().axisX->setTitleText(m_energyAxis
-                                  ? QStringLiteral("能量 keV")
-                                  : QStringLiteral("道址"));
-        cur().axisX->setLabelFormat(m_energyAxis ? "%.1f" : "%d");
+    /* 每个窗格按各自的道数与旧映射记下当前视图范围，再统一切换换算方式。
+       必须逐窗格换算轴范围、标题与刻度格式：谱线数据点由 refreshPaneVisuals
+       按新模式重建，若轴范围仍停在旧模式，非活动窗格就会出现谱线缩在一角
+       或越出绘图区的错位。 */
+    for (SpectrumPane *p : m_panes) {
+        if (!p || !p->view || !p->axisX) continue;
+        const int n = p->data.size();
+        double c1 = 0.0, c2 = double(n);
+        c1 = p->view->fromAxisX(p->axisX->min());
+        c2 = p->view->fromAxisX(p->axisX->max());
+        // 原轴上限按 8192 道设定，载入 6000 道谱后收到实际道数
+        c1 = qBound(0.0, c1, double(n));
+        c2 = qBound(0.0, c2, double(n));
+        p->view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
+                             m_engine->keVPerChannel(n), n);
+        p->axisX->setTitleText(m_energyAxis
+                               ? QStringLiteral("能量 keV")
+                               : QStringLiteral("道址"));
+        p->axisX->setLabelFormat(m_energyAxis ? "%.1f" : "%d");
         if (c2 > c1)
-            cur().axisX->setRange(cur().view->toAxisX(c1), cur().view->toAxisX(c2));
+            p->axisX->setRange(p->view->toAxisX(c1), p->view->toAxisX(c2));
     }
     for (SpectrumPane *p : m_panes) refreshPaneVisuals(p);
     updateFitResultPanel();

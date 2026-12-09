@@ -622,6 +622,18 @@ double sp_context_fwhm(const sp_context_t *ctx, double E_keV)
     return ctx ? sp_fwhm(ctx, E_keV) : 0.0;
 }
 
+double sp_context_calibrated_fwhm(const sp_context_t *ctx, double E_keV)
+{
+    if (!ctx || !ctx->cal || ctx->cal->n_points <= 0)
+        return sp_context_fwhm(ctx, E_keV);
+    const sp_calibration_t *cal = ctx->cal;
+    const double e = E_keV > 0.0 ? E_keV : 0.0;
+    double a = sp_clip(sp_polyval(cal->shape_a, 3, e), 0.8, 200.0);
+    double nu = sp_clip(sp_polyval(cal->shape_nu, 1, e), 0.0, 5.0);
+    double mm = sp_clip(sp_polyval(cal->shape_m, 1, e), 1.7, 40.0);
+    return a * sp_width_factor(nu, mm, 0.0);
+}
+
 double sp_context_eff(const sp_context_t *ctx, double E_keV)
 {
     return ctx ? sp_eff(ctx, E_keV) : 1.0;
@@ -1500,22 +1512,9 @@ static sp_status_t cal_add(sp_cal_state_t *s, const sp_spectrum_t *spec,
     int nlines = 0;
     const double *elines = NULL, *intens = NULL;
     double *own_e = NULL, *own_i = NULL;
-    int lib = info->nuclide ? find_lib_entry(info->nuclide) : -1;
-    if (lib >= 0) {
-        const sp_lib_entry_t *e = &sp_lib_entries[lib];
-        nlines = e->n_lines;
-        own_e = (double *)sp_malloc((size_t)nlines * sizeof(double));
-        own_i = (double *)sp_malloc((size_t)nlines * sizeof(double));
-        if (!own_e || !own_i) {
-            sp_free(own_e); sp_free(own_i); sp_free(y);
-            return sp_response_error(r, SP_ERR_NO_MEMORY, "线表缓冲区分配失败");
-        }
-        for (int k = 0; k < nlines; ++k) {
-            own_e[k] = e->lines[2 * k];
-            own_i[k] = e->lines[2 * k + 1];
-        }
-        elines = own_e; intens = own_i;
-    } else if (info->lines_keV && info->n_lines > 0) {
+    /* 显式线表优先：调用方可指定本次刻度只用核素的某条特征线，
+       例如 Co57 只用 122.06 keV，跳过 136.47 keV 弱峰。 */
+    if (info->lines_keV && info->n_lines > 0) {
         nlines = info->n_lines;
         elines = info->lines_keV;
         if (info->intensity) {
@@ -1531,9 +1530,25 @@ static sp_status_t cal_add(sp_cal_state_t *s, const sp_spectrum_t *spec,
             intens = own_i;
         }
     } else {
-        sp_free(y);
-        return sp_response_error(r, SP_ERR_INVALID_ARG,
-                                 "需要核素名或显式能量线表");
+        int lib = info->nuclide ? find_lib_entry(info->nuclide) : -1;
+        if (lib < 0) {
+            sp_free(y);
+            return sp_response_error(r, SP_ERR_INVALID_ARG,
+                                     "需要核素名或显式能量线表");
+        }
+        const sp_lib_entry_t *e = &sp_lib_entries[lib];
+        nlines = e->n_lines;
+        own_e = (double *)sp_malloc((size_t)nlines * sizeof(double));
+        own_i = (double *)sp_malloc((size_t)nlines * sizeof(double));
+        if (!own_e || !own_i) {
+            sp_free(own_e); sp_free(own_i); sp_free(y);
+            return sp_response_error(r, SP_ERR_NO_MEMORY, "线表缓冲区分配失败");
+        }
+        for (int k = 0; k < nlines; ++k) {
+            own_e[k] = e->lines[2 * k];
+            own_i[k] = e->lines[2 * k + 1];
+        }
+        elines = own_e; intens = own_i;
     }
 
     /* 按 5 倍半高宽分组，组内多线共享 a 与 shift。 */
@@ -1695,6 +1710,34 @@ static sp_status_t cal_finalize(sp_cal_state_t *s, sp_response_t *r)
     }
     cal->max_abs_residual_keV = maxres;
 
+    /* 峰宽系数由解析模型给出能量依赖形状，再用实测峰宽与解析峰宽之比
+       修正。log(FWHM_meas/FWHM_ana) 对 log(E) 拟合一次多项式，两组以上
+       有效样点时曲线同时反映整体倍率和随能量的倾斜，实测样点因此落在
+       曲线上；没有有效峰宽时保留原解析采样。 */
+    double ratio_coef[2] = {0.0, 0.0};
+    int nr = 0;
+    double *rl = (double *)sp_malloc((size_t)(n + 1) * sizeof(double));
+    double *rr = (double *)sp_malloc((size_t)(n + 1) * sizeof(double));
+    if (rl && rr) {
+        for (int i = 0; i < n; ++i) {
+            const double fwhm = s->points[i].fwhm_keV;
+            const double e = xe[i];
+            if (!(fwhm > 0.0) || !(e > 0.0)) continue;
+            const double ana = sp_fwhm(ctx, e);
+            if (!(ana > 0.0)) continue;
+            rl[nr] = log(e);
+            rr[nr] = log(fwhm / ana);
+            ++nr;
+        }
+        if (nr >= 2) {
+            st = sp_polyfit(rl, rr, nr, 1, ratio_coef);
+            if (st != SP_OK) nr = 0;
+        } else if (nr == 1) {
+            ratio_coef[0] = rr[0];
+        }
+    }
+    sp_free(rl); sp_free(rr);
+
     int P = c->a_fit_points;
     double *ga = (double *)sp_malloc((size_t)P * sizeof(double));
     double *ya = (double *)sp_malloc((size_t)P * sizeof(double));
@@ -1707,8 +1750,10 @@ static sp_status_t cal_finalize(sp_cal_state_t *s, sp_response_t *r)
                    * i / (P - 1);
         double nu = sp_clip(sp_polyval(cal->shape_nu, 1, e), 0.0, 5.0);
         double mm = sp_clip(sp_polyval(cal->shape_m, 1, e), 1.7, 40.0);
+        const double corr = nr > 0
+                            ? exp(sp_polyval(ratio_coef, 1, log(e))) : 1.0;
         ga[i] = e;
-        ya[i] = sp_fwhm(ctx, e) / sp_width_factor(nu, mm, 0.0);
+        ya[i] = sp_fwhm(ctx, e) * corr / sp_width_factor(nu, mm, 0.0);
     }
     st = sp_polyfit(ga, ya, P, 3, cal->shape_a);
     sp_free(ga); sp_free(ya);
@@ -1858,8 +1903,7 @@ static sp_status_t cal_process(sp_module_t *module, const sp_request_t *req,
 
 int sp_calibration_last_fit(const sp_module_t *module,
                             sp_cal_fit_point_t *out, int n_max)
-{
-    if (!module || module->kind != SP_MODULE_CALIBRATION ||
+{    if (!module || module->kind != SP_MODULE_CALIBRATION ||
         !module->state || !out || n_max <= 0) return 0;
     const sp_cal_state_t *s = (const sp_cal_state_t *)module->state;
     int n = s->n_last_fit;
@@ -1868,6 +1912,41 @@ int sp_calibration_last_fit(const sp_module_t *module,
     if (n > 0)
         memcpy(out, s->last_fit, (size_t)n * sizeof(sp_cal_fit_point_t));
     return n;
+}
+
+sp_status_t sp_calibration_add_fit_points(sp_module_t *module,
+                                          const sp_cal_fit_point_t *points,
+                                          int n_points)
+{
+    if (!module || module->kind != SP_MODULE_CALIBRATION || !module->state ||
+        !points || n_points <= 0)
+        return SP_ERR_INVALID_ARG;
+    sp_cal_state_t *s = (sp_cal_state_t *)module->state;
+    if (s->finalized) {
+        s->finalized = 0;
+        sp_calibration_free(s->ctx->cal);
+        s->ctx->cal = NULL;
+        s->ctx->eff_loaded = 0;
+    }
+    for (int k = 0; k < n_points; ++k) {
+        sp_cal_point_t p;
+        memset(&p, 0, sizeof(p));
+        p.E_nominal_keV = points[k].E_nominal_keV;
+        p.E_fit_keV = points[k].E_fit_keV;
+        p.area = points[k].area;
+        p.a = points[k].a;
+        p.nu = points[k].nu;
+        p.m = points[k].m;
+        p.shift_keV = points[k].shift_keV;
+        p.fwhm_keV = points[k].fwhm_keV;
+        p.chi2_red = points[k].chi2_red;
+        const sp_status_t st = cal_append(s, &p);
+        if (st != SP_OK) return st;
+        if (s->n_last_fit < SP_MAX_CAL_FIT_POINTS)
+            s->last_fit[s->n_last_fit++] = points[k];
+    }
+    ++s->n_spectra;
+    return SP_OK;
 }
 
 static void cal_destroy(sp_module_t *module)
@@ -2939,6 +3018,48 @@ static sp_status_t id_core(sp_context_t *ctx, const sp_lib_view_t *view,
         for (int k = imin; k < ns - 1; ++k)
             support[k] = support[k + 1];
         --ns;
+    }
+
+    /* 7b. 共线单峰核素抑制。某核素若仅由一个峰支撑，而该峰落在另一个
+       更强核素的特征线邻域内，这个峰应归给更强核素，不单独报出该核素。
+       Co57 的 136.47 keV 伴随峰据此参与确认，避免 99mTc 的 140.511 keV
+       这类单线核素把伴随峰当成独立证据。逐次剔除后在剩余 support 上重估。 */
+    while (ns > 1) {
+        int drop = -1;
+        for (int k = 0; k < ns && drop < 0; ++k) {
+            int matched = 0;
+            int onlyPeak = -1;
+            double ak = a_s[k] / (scale[support[k]] > 0.0 ? scale[support[k]] : 1.0);
+            for (int i = 0; i < P; ++i) {
+                if (M[(size_t)i * L + (size_t)support[k]] > 0.0) {
+                    ++matched;
+                    onlyPeak = i;
+                }
+            }
+            if (matched != 1 || onlyPeak < 0) continue;
+            const double Ep = peaks[onlyPeak];
+            const double win = fmax(2.0 * sp_fwhm(ctx, Ep), 4.0);
+            for (int j = 0; j < ns && drop < 0; ++j) {
+                if (j == k) continue;
+                const double aj = a_s[j] / (scale[support[j]] > 0.0
+                                             ? scale[support[j]] : 1.0);
+                if (aj <= ak) continue;
+                for (int t = 0; t < view->n_lines; ++t) {
+                    if (view->lines[t].column != support[j]) continue;
+                    if (fabs(view->lines[t].E_keV - Ep) <= win) {
+                        drop = k;
+                        break;
+                    }
+                }
+            }
+        }
+        if (drop < 0) break;
+        for (int m = drop; m < ns - 1; ++m) support[m] = support[m + 1];
+        --ns;
+        sp_free(Xs); sp_free(a_s); sp_free(z);
+        Xs = NULL; a_s = NULL; z = NULL;
+        rc = id_refit(Xn, P, L, support, ns, y, &Xs, &a_s, &z);
+        if (rc != SP_OK) goto cleanup;
     }
 
     /* 8. support 为空的退化分支 */

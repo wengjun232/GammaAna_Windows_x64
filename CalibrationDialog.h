@@ -28,6 +28,7 @@ class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QListWidgetItem;
 class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
@@ -47,6 +48,21 @@ struct CalibrationEntry {
     int peakHi = 0;
     double peakChannel = 0.0;       // 区间内实测峰中心的道址
     int points = 0;
+
+    /* 与分析界面同一套 CztPeakFit 在原始道址区间上的拟合结果。峰位、峰宽
+       以道址为单位，netArea 为净面积计数，fitCurve 按道址索引给出本底、
+       峰形与合计曲线，供谱图叠加显示。 */
+    bool fitted = false;
+    double fitMu = 0.0;
+    double fitFwhm = 0.0;
+    double fitArea = 0.0;
+    double fitNu = 0.0;
+    double fitM = 0.0;
+    double fitA = 0.0;
+    double fitChi2 = 0.0;
+    QVector<double> fitBg;
+    QVector<double> fitPeak;
+    QVector<double> fitTotal;
 };
 
 class CalibrationDialog : public QDialog
@@ -66,20 +82,18 @@ signals:
 
 private slots:
     void onAxisChanged();
-    void onReadMappingFile();
-    void onReadMappingDir();
-    void onDeriveScaleFromPeaks();
-    void onBrowseCalPath();
-    void onBrowseModelDir();
+    void onUpdateEfficiency();
     void onImportCal();
     void onImportCalFile();
     void onImportCalCurrent();
+    void onApplyEntry();
     void onRemoveCalEntry();
     void onRunCalibration();
-    void onLoadCal();
+    void onViewMatrix();
     void onRestoreDefault();
     void onExportResponse();
     void onCalSelectionChanged();
+    void onNuclideChosen();
     void onViewOptionChanged();
     void onCurveChanged();
     void refreshAllCharts();
@@ -93,16 +107,17 @@ private:
     void printLine(const QString &line);
     QVector<double> providerSpectrum() const;
     QVector<double> loadSpectrumFile(const QString &path, bool *ok) const;
-    bool readMappingFromPaths(const QStringList &paths, double *offset,
-                              double *fullScale, QString *err);
     bool deriveScaleFromPeaks(QString *err);
     QVector<QPointF> calibrationPoints(QVector<int> *indices = nullptr) const;
     int calibrationChannelCount() const;
     void addEntry(const QVector<double> &raw, const QString &source);
     void clearFitResults();
+    void promptEnergyOptions(const QString &libName);
+    int fitEntry(int row, QString *err = nullptr);
 
     void rebuildSpectrumChart();
     void rebuildResultChart();
+    void rebuildResultCurveChart();
     void refreshFitTable();
     void refreshCurveInfo();
     double modelValue(int kind, double energy) const;
@@ -115,10 +130,8 @@ private:
 
     QDoubleSpinBox *m_fullScale = nullptr;
     QDoubleSpinBox *m_offset = nullptr;
-    QLabel *m_axisHint = nullptr;
-    QLineEdit *m_modelDirEdit = nullptr;
-    QLabel *m_effLabel = nullptr;
-    QLineEdit *m_calPathEdit = nullptr;
+    QPushButton *m_btnMatrix = nullptr;
+    QPushButton *m_btnUpdateEff = nullptr;
 
     QLineEdit *m_nuclideEdit = nullptr;
     QDoubleSpinBox *m_peakEnergy = nullptr;
@@ -126,6 +139,7 @@ private:
     QSpinBox *m_peakHi = nullptr;
     QListWidget *m_calList = nullptr;
     QPushButton *m_btnImportCal = nullptr;
+    QPushButton *m_btnApplyEntry = nullptr;
     QPushButton *m_btnRunCal = nullptr;
 
     QLabel *m_responseLabel = nullptr;
@@ -135,8 +149,11 @@ private:
     QTabWidget *m_plotTabs = nullptr;
     QChartView *m_spectrumView = nullptr;
     QChartView *m_resultView = nullptr;
-    QCheckBox *m_logAxis = nullptr;
+    QChartView *m_curveView = nullptr;
+    QComboBox *m_axisMode = nullptr;
     QCheckBox *m_normalize = nullptr;
+    QCheckBox *m_onlySelected = nullptr;
+    QCheckBox *m_focusRange = nullptr;
     QComboBox *m_curveCombo = nullptr;
     QTableWidget *m_fitTable = nullptr;
     QLabel *m_spectrumLegend = nullptr;
@@ -147,6 +164,7 @@ private:
     QPlainTextEdit *m_output = nullptr;
 
     QVector<CalibrationEntry> m_entries;
+    QString m_lastPromptedNuclide;
     bool m_calDone = false;
 };
 

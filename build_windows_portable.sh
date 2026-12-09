@@ -107,7 +107,7 @@ mingw32-make.exe -f Makefile.win -j"$(nproc 2>/dev/null || echo 2)" > "$BUILD/bu
 
 # 手工组装运行库。windeployqt 会把该 SDK 的 release 版 qwindows.dll 误判为 debug 插件，
 # 因此按 PE 导入表收集，不调用 windeployqt。
-mkdir -p "$OUT/platforms" "$OUT/styles" "$OUT/imageformats" "$OUT/models"
+mkdir -p "$OUT/platforms" "$OUT/styles" "$OUT/imageformats" "$OUT/models" "$OUT/calibration"
 cp "$BUILD/release/GammaSense.exe" "$OUT/GammaSense.exe"
 
 # 绿色包里的运行库若与 SDK 完全一致就不再覆盖。旧版程序正在运行时，
@@ -164,7 +164,21 @@ base = os.path.dirname(out)
 skip_dirs = {'.git', 'algo_src', 'source', 'build', os.path.basename(out)}
 skip_files = {'Makefile', 'build_windows_portable.sh', 'build.bat',
               'GammaSense_源码.zip', 'specpipe_calibration.bin'}
+# 旧版绿色包把刻度结果放在程序根目录，新版本一律放 calibration 子目录。
+# 清理历史遗留文件，避免升级后同时出现两套结果。
+old_cal = os.path.join(out, 'specpipe_calibration.bin')
+if os.path.exists(old_cal):
+    os.remove(old_cal)
+# calibration 目录只保留空目录结构，测试或运行时写入的刻度结果不随包发布。
+cal_dir = os.path.join(out, 'calibration')
+if os.path.isdir(cal_dir):
+    for name in os.listdir(cal_dir):
+        p = os.path.join(cal_dir, name)
+        if os.path.isfile(p):
+            os.remove(p)
 with zipfile.ZipFile(zippath, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    # 空目录也要进包，保证解包后 calibration 路径存在
+    z.writestr(os.path.basename(out) + '/calibration/', '')
     for root, dirs, files in os.walk(out):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for name in sorted(files):

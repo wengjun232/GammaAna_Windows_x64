@@ -217,14 +217,22 @@ SpectrumEngine::SpectrumEngine()
     setModelDir(QString(), &msg);
     ensureDefaultResponse(&msg);
 
-    /* 开机沿用最近一次实测刻度：默认路径存在带标度的结果文件时加载，
-       同时恢复响应矩阵与能量标度。没有该文件时保持内置默认响应与默认标度。 */
-    const QString defaultCal =
-        QDir(QCoreApplication::applicationDirPath()).filePath("specpipe_calibration.bin");
-    if (calibrationFileHasAxis(defaultCal)) {
+    /* 开机沿用最近一次实测刻度：calibration 目录存在带标度的结果文件时加载，
+       同时恢复响应矩阵与能量标度。没有该文件时保持内置默认响应与默认标度，
+       内置矩阵作为原始备用始终可用。 */
+    const QString latestCal = defaultCalibrationPath();
+    if (calibrationFileHasAxis(latestCal)) {
         QString err;
-        if (loadCalibration(defaultCal, &err)) m_calPath = defaultCal;
+        if (loadCalibration(latestCal, &err)) m_calPath = latestCal;
+    } else {
+        m_calPath = latestCal;
     }
+}
+
+QString SpectrumEngine::defaultCalibrationPath()
+{
+    return QDir(QDir(QCoreApplication::applicationDirPath()).filePath("calibration"))
+        .filePath("latest.calibration.bin");
 }
 
 SpectrumEngine::~SpectrumEngine()
@@ -329,6 +337,40 @@ bool SpectrumEngine::setModelDir(const QString &dir, QString *msg)
     return true;
 }
 
+bool SpectrumEngine::updateEfficiencyCurve(const QString &filePath, QString *msg)
+{
+    if (filePath.isEmpty() || !QFile::exists(filePath)) {
+        if (msg) *msg = QStringLiteral("所选效率曲线文件不存在");
+        return false;
+    }
+    QFile src(filePath);
+    if (!src.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (msg) *msg = QStringLiteral("所选效率曲线文件无法读取");
+        return false;
+    }
+    const QByteArray data = src.readAll();
+    src.close();
+    if (data.trimmed().isEmpty()) {
+        if (msg) *msg = QStringLiteral("所选效率曲线文件为空");
+        return false;
+    }
+
+    /* 内置模型目录随绿色包发布，更新写入该目录，下次启动沿用新曲线。 */
+    const QString modelDir = QDir(QCoreApplication::applicationDirPath()).filePath("models");
+    if (!QDir().mkpath(modelDir)) {
+        if (msg) *msg = QStringLiteral("内置模型目录无法创建");
+        return false;
+    }
+    QFile dst(QDir(modelDir).filePath("sp_efficiency.txt"));
+    if (!dst.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        if (msg) *msg = QStringLiteral("内置效率曲线不可写，请检查程序目录权限");
+        return false;
+    }
+    dst.write(data);
+    dst.close();
+    return setModelDir(modelDir, msg);
+}
+
 void SpectrumEngine::setActivity(const QString &nuclide, double value)
 {
     m_activity.insert(nuclide, value);
@@ -401,6 +443,11 @@ SpCalModel SpectrumEngine::calibrationModel() const
 double SpectrumEngine::fwhmAt(double keV) const
 {
     return sp_context_fwhm(m_ctx, keV);
+}
+
+double SpectrumEngine::calibratedFwhmAt(double keV) const
+{
+    return sp_context_calibrated_fwhm(m_ctx, keV);
 }
 
 double SpectrumEngine::efficiencyAt(double keV) const
@@ -619,6 +666,14 @@ bool SpectrumEngine::addCalibrationByName(const QString &libraryName,
     sp_cal_info_t info = {};
     info.nuclide = name.constData();
     info.activity = m_activity.value(nuclide, 0.0);
+    /* Co57 刻度只用 122.06 keV 全能峰，136.47 keV 弱峰不参与求标度。 */
+    static const double kCo57Line[] = {122.06};
+    static const double kCo57Intensity[] = {0.856};
+    if (nuclide == QStringLiteral("57Co")) {
+        info.lines_keV = kCo57Line;
+        info.intensity = kCo57Intensity;
+        info.n_lines = 1;
+    }
     sp_request_t req = {};
     req.op = SP_OP_ADD;
     req.spectrum = &spec;
@@ -670,6 +725,44 @@ bool SpectrumEngine::addCalibrationByName(const QString &libraryName,
     return true;
 }
 
+bool SpectrumEngine::addCalibrationFromFit(const QString &libraryName,
+                                           const QVector<SpCalPoint> &points,
+                                           QString *err)
+{
+    if (points.isEmpty()) {
+        if (err) *err = QStringLiteral("没有可写入的峰拟合样点");
+        return false;
+    }
+    QVector<sp_cal_fit_point_t> buf;
+    buf.reserve(points.size());
+    for (const SpCalPoint &p : points) {
+        sp_cal_fit_point_t q = {};
+        q.E_nominal_keV = p.nominal_keV;
+        q.E_fit_keV = p.fit_keV;
+        q.area = p.area;
+        q.a = p.a;
+        q.nu = p.nu;
+        q.m = p.m;
+        q.shift_keV = p.shift_keV;
+        q.fwhm_keV = p.fwhm_keV;
+        q.chi2_red = p.chi2_red;
+        buf.append(q);
+    }
+    const sp_status_t st = sp_calibration_add_fit_points(
+        m_cal, buf.constData(), buf.size());
+    if (st != SP_OK) {
+        if (err) *err = QStringLiteral("写入峰拟合样点失败：%1")
+                            .arg(QString::fromUtf8(sp_status_message(st)));
+        return false;
+    }
+    for (const SpCalPoint &p : points) {
+        SpCalPoint copy = p;
+        copy.nuclide = libraryName;
+        m_calPoints.append(copy);
+    }
+    return true;
+}
+
 bool SpectrumEngine::finalizeCalibration(const QString &path,
                                          QString *summary, QString *err)
 {
@@ -690,6 +783,7 @@ bool SpectrumEngine::finalizeCalibration(const QString &path,
         return false;
     }
     const QString target = path.isEmpty() ? m_calPath : path;
+    QDir().mkpath(QFileInfo(target).absolutePath());
     const bool saved = saveCalibrationFile(cal, target, m_fullScale, m_offset);
     if (summary) {
         *summary = QStringLiteral(
@@ -775,6 +869,32 @@ QString SpectrumEngine::responseSummary() const
 /* 把上下文里的列压缩响应矩阵读出为文件。默认写 Matrix Market 坐标文本，
    每行是「行号 列号 数值」；.csv 写同样的三列但带表头且道址从 0 起算；
    .bin 复用刻度结果格式，可被 loadCalibration 原样回读。 */
+SpMatrixInfo SpectrumEngine::responseMatrixInfo(int maxEntries) const
+{
+    SpMatrixInfo info;
+    const sp_calibration_t *cal = sp_context_calibration(m_ctx);
+    if (!cal || !cal->response) return info;
+    const sp_matrix_t *m = cal->response;
+    info.valid = true;
+    info.rows = m->rows;
+    info.cols = m->cols;
+    info.minKeV = cal->min_keV;
+    info.binKeV = cal->bin_keV;
+    info.nChannels = cal->n_channels;
+    const int limit = qMax(0, maxEntries);
+    for (int j = 0; j < m->cols && info.entries.size() < limit; ++j) {
+        for (int k = m->col_ptr[j]; k < m->col_ptr[j + 1]; ++k) {
+            if (info.entries.size() >= limit) break;
+            SpMatrixEntry e;
+            e.row = m->row_idx[k];
+            e.col = j;
+            e.value = double(m->val[k]);
+            info.entries.append(e);
+        }
+    }
+    return info;
+}
+
 bool SpectrumEngine::exportResponseMatrix(const QString &path,
                                           QString *summary, QString *err)
 {

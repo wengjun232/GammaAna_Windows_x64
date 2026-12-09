@@ -282,6 +282,13 @@ sp_status_t sp_create_identification(sp_context_t *ctx, sp_module_t **out);
 int sp_calibration_last_fit(const sp_module_t *module,
                             sp_cal_fit_point_t *out, int n_max);
 
+/* 直接追加外部拟合得到的刻度样点。上层用自有峰拟合算法在原始谱上完成
+   拟合后，把样点送入刻度模块，后续 FINALIZE 与内置拟合走同一条标定流程。
+   按每张刻度谱逐次调用，调用前应由上层复位刻度模块。 */
+sp_status_t sp_calibration_add_fit_points(sp_module_t *module,
+                                          const sp_cal_fit_point_t *points,
+                                          int n_points);
+
 /* 对称 Pearson-IV 峰形，供调用方按样点参数重绘拟合曲线。x 与 mu 单位为
    keV，a 为宽度参数，nu 取 0 且 asym_eps 取 0 时为对称峰。 */
 double sp_pearson4_shape(double x, double mu, double a, double nu,
@@ -291,6 +298,9 @@ double sp_pearson4_shape(double x, double mu, double a, double nu,
    keV，效率为相对值。绘制分辨率与效率响应曲线时直接取用，调用方不必重复
    实现三点分段 FWHM 与 log 效率多项式的求值顺序。 */
 double sp_context_fwhm(const sp_context_t *ctx, double E_keV);
+/* 用当前生效刻度结果的 shape_a/nu/m 多项式求分辨率。实测刻度存在时反映
+   拟合结果，否则回退到 sp_context_fwhm 的解析模型。 */
+double sp_context_calibrated_fwhm(const sp_context_t *ctx, double E_keV);
 double sp_context_eff(const sp_context_t *ctx, double E_keV);
 
 /* 统一调用入口，三个模块完全一致。 */
