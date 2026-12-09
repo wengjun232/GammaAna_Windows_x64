@@ -1827,8 +1827,11 @@ void MainWindow::paintExportHeader(QPainter *p, int width) const
 
 QStringList MainWindow::fitExportHeaders() const
 {
-    return QStringList() << QStringLiteral("峰位 道") << QStringLiteral("能量 keV")
-                         << QStringLiteral("FWHM 道") << QStringLiteral("分辨率 %");
+    QStringList h;
+    h << QStringLiteral("峰位 道");
+    if (m_energyAxis) h << QStringLiteral("能量 keV");
+    h << QStringLiteral("FWHM 道") << QStringLiteral("分辨率 %");
+    return h;
 }
 
 QVector<QStringList> MainWindow::fitExportRows() const
@@ -1838,7 +1841,7 @@ QVector<QStringList> MainWindow::fitExportRows() const
         if (!r.ok) continue;
         QStringList row;
         row << QString::number(r.peak, 'f', 1);
-        row << QString::number(r.peakKeV, 'f', 2);
+        if (m_energyAxis) row << QString::number(r.peakKeV, 'f', 2);
         row << QString::number(r.fwhm, 'f', 2);
         row << QString::number(r.resolution, 'f', 2);
         rows << row;
