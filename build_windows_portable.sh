@@ -164,20 +164,10 @@ base = os.path.dirname(out)
 skip_dirs = {'.git', 'algo_src', 'source', 'build', os.path.basename(out)}
 skip_files = {'Makefile', 'build_windows_portable.sh', 'build.bat',
               'GammaSense_源码.zip', 'specpipe_calibration.bin'}
-# 旧版绿色包把刻度结果放在程序根目录，新版本一律放 calibration 子目录。
-# 清理历史遗留文件，避免升级后同时出现两套结果。
-old_cal = os.path.join(out, 'specpipe_calibration.bin')
-if os.path.exists(old_cal):
-    os.remove(old_cal)
-# calibration 目录只保留空目录结构，测试或运行时写入的刻度结果不随包发布。
-cal_dir = os.path.join(out, 'calibration')
-if os.path.isdir(cal_dir):
-    for name in os.listdir(cal_dir):
-        p = os.path.join(cal_dir, name)
-        if os.path.isfile(p):
-            os.remove(p)
+# 用户已有的刻度结果一律保留，既不清理程序根目录的旧版结果，也不清空
+# calibration 子目录。每次重建绿色包都沿用已标定的刻度，避免反复重新刻度。
 with zipfile.ZipFile(zippath, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-    # 空目录也要进包，保证解包后 calibration 路径存在
+    # 保证解包后 calibration 路径存在；目录内已有结果由下面的 os.walk 一并写入
     z.writestr(os.path.basename(out) + '/calibration/', '')
     for root, dirs, files in os.walk(out):
         dirs[:] = [d for d in dirs if d not in skip_dirs]

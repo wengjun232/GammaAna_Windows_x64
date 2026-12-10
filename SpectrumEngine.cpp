@@ -733,6 +733,11 @@ bool SpectrumEngine::addCalibrationFromFit(const QString &libraryName,
         if (err) *err = QStringLiteral("没有可写入的峰拟合样点");
         return false;
     }
+    /* 源强从 activity.txt 加载的表中按核素名取；发射几率按标称能量在核素
+       线表中匹配最接近的一条。Co57 的 122.06 keV 对应 0.856。两者齐备时
+       内核把该峰作为效率幅度定标点，否则只参与能量与峰形刻度。 */
+    const double act = m_activity.value(libraryName, 0.0);
+    const QVector<SpNuclideLine> lines = nuclideLines(libraryName);
     QVector<sp_cal_fit_point_t> buf;
     buf.reserve(points.size());
     for (const SpCalPoint &p : points) {
@@ -746,6 +751,14 @@ bool SpectrumEngine::addCalibrationFromFit(const QString &libraryName,
         q.shift_keV = p.shift_keV;
         q.fwhm_keV = p.fwhm_keV;
         q.chi2_red = p.chi2_red;
+        q.activity = act;
+        double best = 0.0;
+        double bestDist = 1e9;
+        for (const SpNuclideLine &ln : lines) {
+            const double d = qAbs(ln.E_keV - p.nominal_keV);
+            if (d < bestDist) { bestDist = d; best = ln.intensity; }
+        }
+        q.intensity = (bestDist < 1.0) ? best : 0.0;
         buf.append(q);
     }
     const sp_status_t st = sp_calibration_add_fit_points(

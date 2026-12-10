@@ -1759,29 +1759,26 @@ static sp_status_t cal_finalize(sp_cal_state_t *s, sp_response_t *r)
     sp_free(ga); sp_free(ya);
     if (st != SP_OK) goto fail;
 
+    /* 效率定标：模拟给出的预测曲线只差一个绝对幅度，能量依赖形状保持不变。
+       每个已知源强的峰给出实测效率 eps_hat，与当前预测曲线在该能量的取值
+       之比取对数，多个峰取几何平均，得到整条曲线共同的幅度修正 exp(logk)。
+       这样单点 Co57 即可完成定标，多源时也不会改动预测曲线的形状。 */
     int ng = 0;
-    for (int i = 0; i < n; ++i)
-        if (xe[i] > 40.0 && s->points[i].eps_hat > 0.0) ++ng;
-    if (ng >= 2) {
-        double *gl = (double *)sp_malloc((size_t)ng * sizeof(double));
-        double *gy = (double *)sp_malloc((size_t)ng * sizeof(double));
-        if (!gl || !gy) {
-            sp_free(gl); sp_free(gy); st = SP_ERR_NO_MEMORY; goto fail;
-        }
-        int k = 0;
-        for (int i = 0; i < n; ++i) {
-            if (xe[i] <= 40.0 || s->points[i].eps_hat <= 0.0) continue;
-            gl[k] = log(xe[i] / cal->eff_ref_keV);
-            gy[k] = log(s->points[i].eps_hat);
-            ++k;
-        }
-        /* 样点少于 4 个时把效率曲线降为低次多项式，避免正规方程欠定；
-           系数数组高位保持 0，按三次多项式求值时与低次多项式等价。 */
-        int eff_deg = ng - 1;
-        if (eff_deg > 3) eff_deg = 3;
-        st = sp_polyfit(gl, gy, ng, eff_deg, cal->eff_poly);
-        sp_free(gl); sp_free(gy);
-        if (st != SP_OK) goto fail;
+    double sum_logk = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (xe[i] <= 40.0 || s->points[i].eps_hat <= 0.0) continue;
+        double eps_cur = exp(sp_polyval(ctx->eff_poly, 3,
+                                        log(xe[i] / ctx->eff_ref_keV)));
+        if (eps_cur <= 0.0) continue;
+        sum_logk += log(s->points[i].eps_hat / eps_cur);
+        ++ng;
+    }
+    if (ng >= 1) {
+        double logk = sum_logk / ng;
+        cal->eff_ref_keV = ctx->eff_ref_keV;
+        for (int j = 0; j < 4; ++j) cal->eff_poly[j] = ctx->eff_poly[j];
+        /* 多项式按 Horner 求值，末位是常数项；常数项加 logk 等于整条曲线乘 exp(logk)。 */
+        cal->eff_poly[3] += logk;
         cal->eff_valid = 1;
         double maxdev = 0.0;
         for (int i = 0; i < n; ++i) {
@@ -1940,6 +1937,18 @@ sp_status_t sp_calibration_add_fit_points(sp_module_t *module,
         p.shift_keV = points[k].shift_keV;
         p.fwhm_keV = points[k].fwhm_keV;
         p.chi2_red = points[k].chi2_red;
+        p.activity = points[k].activity;
+        p.intensity = points[k].intensity;
+        /* 由已知源强反推全能峰效率。峰位与标称能量的偏差用识别同一套
+           峰形权重修正，使单点定标后的效率与识别活度口径严格一致。 */
+        if (p.activity > 0.0 && p.intensity > 0.0) {
+            double shape = sp_fwhm(s->ctx, p.E_nominal_keV) / 2.355;
+            if (shape < 0.3) shape = 0.3;
+            double d = (p.E_fit_keV - p.E_nominal_keV) / shape;
+            double w = exp(-0.5 * d * d);
+            p.eps_hat = p.area / (p.activity * p.intensity * w);
+            p.s_eps_hat = 0.0;
+        }
         const sp_status_t st = cal_append(s, &p);
         if (st != SP_OK) return st;
         if (s->n_last_fit < SP_MAX_CAL_FIT_POINTS)

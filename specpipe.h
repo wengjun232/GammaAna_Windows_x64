@@ -129,6 +129,11 @@ typedef struct sp_cal_fit_point {
     double shift_keV;
     double fwhm_keV;
     double chi2_red;
+    /* 已知活度标度：activity>0 且 intensity>0 时，该峰作为效率幅度定标点。
+       activity 用源强标度，intensity 为对应全能峰发射几率；两者为 0 时
+       该峰只参与能量与峰形刻度，效率沿用当前预测曲线。 */
+    double activity;
+    double intensity;
 } sp_cal_fit_point_t;
 
 typedef struct sp_peak {

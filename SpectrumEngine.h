@@ -80,6 +80,24 @@ struct SpCalModel {
     int eff_valid = 0;
 };
 
+/* 响应矩阵的非零元视图，供刻度窗口以表格查看。行列为能量道索引，值为
+   列和归一的响应系数。 */
+struct SpMatrixEntry {
+    int row = 0;
+    int col = 0;
+    double value = 0.0;
+};
+
+struct SpMatrixInfo {
+    bool valid = false;
+    int rows = 0;
+    int cols = 0;
+    double minKeV = 0.0;
+    double binKeV = 0.0;
+    int nChannels = 0;
+    QVector<SpMatrixEntry> entries;
+};
+
 struct SpDeconResult {
     QVector<double> spectrum;
     QVector<SpPeakRow> peaks;
@@ -119,6 +137,8 @@ public:
     /* 载入效率曲线与刻度源活度。目录里放 sp_efficiency.txt 与 activity.txt。
        找不到文件时使用内嵌的默认效率曲线，不影响其余流程。 */
     bool setModelDir(const QString &dir, QString *msg);
+    /* 把选定的效率曲线文件装入内置模型目录并重新加载。 */
+    bool updateEfficiencyCurve(const QString &filePath, QString *msg);
     QString efficiencySource() const { return m_effSource; }
     void setActivity(const QString &nuclide, double value);
     double activity(const QString &nuclide) const;
@@ -136,6 +156,13 @@ public:
     bool addCalibrationByName(const QString &libraryName,
                               const QVector<double> &raw,
                               SpCalFitResult *out, QString *err);
+
+    /* 用界面在原始道址上自行拟合得到的样点送入刻度模块。峰位、峰宽、面积
+       全部由调用方在道址域求得，引擎按当前能量标度换算为 keV 后写入刻度，
+       与 addCalibrationByName 共用同一条标定与写盘流程。 */
+    bool addCalibrationFromFit(const QString &libraryName,
+                               const QVector<SpCalPoint> &points,
+                               QString *err);
 
     /* 能量 keV 换算成原始谱的道址，供公共谱图标注核素。 */
     double channelForEnergy(double keV, int nRaw) const;
@@ -158,6 +185,9 @@ public:
     /* 按当前生效模型在给定能量处求值，供刻度窗口绘制响应曲线。峰形参数的
        取值区间与响应矩阵构造时的裁剪区间一致。 */
     double fwhmAt(double keV) const;
+    /* 刻度结果给出的分辨率模型：shape_a(E) 乘以 Pearson-IV 宽度因子。
+       有实测刻度时优先返回该值，否则回退到 fwhmAt 的解析模型。 */
+    double calibratedFwhmAt(double keV) const;
     double efficiencyAt(double keV) const;
     double energyFitAt(double nominal_keV) const;
     double shapeAAt(double keV) const;
@@ -184,9 +214,13 @@ public:
     /* 把当前响应矩阵读出为文件。扩展名决定格式：.mtx 为 Matrix Market
        可读文本，.csv 为三列表，.bin 为算法可回读的二进制刻度结果。 */
     bool exportResponseMatrix(const QString &path, QString *summary, QString *err);
+    /* 取当前响应矩阵的非零元用于界面查看，超过上限时按能量靠前的列截断。 */
+    SpMatrixInfo responseMatrixInfo(int maxEntries = 20000) const;
 
     QString calibrationPath() const { return m_calPath; }
     void setCalibrationPath(const QString &path) { m_calPath = path; }
+    /* 刻度结果统一保存在程序目录下 calibration 子目录。 */
+    static QString defaultCalibrationPath();
 
     bool deconvolve(const QVector<double> &raw, SpDeconResult *out, QString *err);
     bool identify(const QVector<double> &raw, const QString &application,
