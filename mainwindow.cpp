@@ -3553,6 +3553,7 @@ void MainWindow::syncAxisMode()
             p->axisX->setRange(p->view->toAxisX(c1), p->view->toAxisX(c2));
     }
     for (SpectrumPane *p : m_panes) refreshPaneVisuals(p);
+    cur().chart->update();
     updateFitResultPanel();
 }
 

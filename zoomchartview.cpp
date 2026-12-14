@@ -663,11 +663,32 @@ void ZoomChartView::wheelEvent(QWheelEvent *event)
     QValueAxis *axisX = qobject_cast<QValueAxis *>(c->axisX());
     QValueAxis *axisY = qobject_cast<QValueAxis *>(c->axisY());
     if (axisX) {
-        const qreal minX = axisX->min();
-        const qreal maxX = axisX->max();
-        const qreal center = (minX + maxX) / 2.0;
-        const qreal halfSpan = (maxX - minX) / 2.0 / factor;
-        applyIntegerXRange(axisX, axisY, center, halfSpan);
+//        const qreal minX = axisX->min();
+//        const qreal maxX = axisX->max();
+//        const qreal center = (minX + maxX) / 2.0;
+//        const qreal halfSpan = (maxX - minX) / 2.0 / factor;
+        QPointF mousePos = event->pos();
+
+        QPointF anchorPoint = c->mapToValue(mousePos);
+        const qreal anchorX = anchorPoint.x(); // 锚点 X 值
+
+        const qreal oldMin = axisX->min();
+        const qreal oldMax = axisX->max();
+        const qreal oldSpan = oldMax - oldMin;
+
+        const qreal newSpan = oldSpan / factor;
+
+        qreal ratio = 0.5;
+        if (oldSpan > 0) {
+            ratio = (anchorX - oldMin) / oldSpan;
+        }
+
+        const qreal newMin = anchorX - ratio * newSpan;
+        const qreal newMax = newMin + newSpan;
+
+        const qreal newCenter = (newMin + newMax) / 2.0;
+        const qreal newHalfSpan = newSpan / 2.0;
+        applyIntegerXRange(axisX, axisY, newCenter, newHalfSpan);
     }
     clearRoiHighlight();
     refreshRoiItems();
