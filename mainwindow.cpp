@@ -1499,35 +1499,19 @@ void MainWindow::handleCommandResponse(quint16 commandId, const QByteArray &data
 
 void MainWindow::onStartClicked()
 {
-    // 设备采集谱占用独立窗格，已打开的文件谱保持原样并列显示
-    if (m_livePane) closePane(m_livePane, true);
-    if (m_panes.size() >= 4) {
-        for (int i = 0; i < m_panes.size(); ++i) {
-            SpectrumPane *pane = m_panes.at(i);
-            if (pane->live) continue;
-            const QString name = pane->title ? pane->title->text() : QStringLiteral("文件能谱");
-            closePane(pane, true);
-            statusBar()->showMessage(
-                QStringLiteral("为设备采集谱腾出窗格，已关闭 %1").arg(name), 5000);
-            break;
-        }
-    }
+    // 采集默认写入当前活动窗格：只有一个窗格时直接在该窗格采集，不再额外新建
+    // 采集窗格；存在多个窗格时，先点选目标窗格即为指定采集窗口。旧的采集窗格
+    // 若不是当前窗格，先关闭，避免每次采集都多留一个窗格。
+    if (m_livePane && m_livePane != &cur()) closePane(m_livePane, true);
 
-    SpectrumPane *p = createSpectrumPane(m_paneHost);
+    SpectrumPane *p = &cur();
+    QVector<double> zero(m_maxChannel, 0.0);
+    loadPane(p, zero, QDateTime::currentDateTime(), 0.0,
+             QStringLiteral("设备实时采集"));
     p->live = true;
-    p->data.resize(m_maxChannel);
-    p->data.fill(0);
-    p->dataLog.resize(m_maxChannel);
-    p->dataLog.fill(0);
-    p->startTime = QDateTime::currentDateTime();
-    p->seconds = 0.0;
-    p->source = QStringLiteral("设备实时采集");
-    p->title->setText(p->source);
+    m_livePane = p;
     p->view->setAxisMode(m_energyAxis, m_engine->offsetKeV(),
                          m_engine->keVPerChannel(p->data.size()), p->data.size());
-    m_livePane = p;
-    m_panes.append(p);
-    relayoutPanes();
     setActivePane(p);
 
     m_isCollecting = true;
